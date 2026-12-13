@@ -200,9 +200,8 @@ def can_send_in(ch, *, need_embed: bool = False, need_files: bool = False) -> bo
     return True
 
 class MediaLinkView(discord.ui.View):
-    """Clean native link button under drops — zero cluttered text bars."""
     def __init__(self, url: str, label: str = "Download HD"):
-        super().__init__(timeout=None)
+        super().__init__(timeout=180)
         self.add_item(
             discord.ui.Button(
                 label=label,
@@ -2082,7 +2081,8 @@ def register_bot_commands(client: F0RB1DBot):
         total_m = int((time.time() - client.started_at) // 60)
         hrs, mins = divmod(total_m, 60)
         uptime_str = f"{hrs}h {mins}m" if hrs else f"{mins}m"
-        ping_ms = round(client.latency * 1000) if client.latency >= 0 else 0
+        lat = client.latency
+        ping_ms = round(lat * 1000) if 0 <= lat < float("inf") else 0
 
         active = [
             f"{FEATURE_ICONS[k]} `{FEATURE_LABELS[k]}`"
