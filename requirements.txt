@@ -1,9 +1,3 @@
-discord.py
-flask
-groq
-pollinations.ai
-PyNaCl
-yt-dlp
-davey
-gradio_client
-aiosqlite
+discord.py>=2.4.0
+aiohttp>=3.9.0
+groq>=0.11.0
