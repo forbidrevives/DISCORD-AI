@@ -1,7 +1,7 @@
 """
-F0RB1D Bot v4 — Production Edition
-Per-server isolated config, persistent UI, graceful SIGTERM flush,
-and strict bandwidth/memory budgeting for Render free tier (5GB/mo, 512MB RAM).
+F0RB1D Bot v4.1 — Production Edition (Render Free-Tier Hardened)
+Per-server isolated config, persistent UI, Cloudflare 429 backoff,
+graceful SIGTERM flush, and strict 5GB/mo bandwidth + 512MB RAM budgets.
 """
 
 import asyncio
@@ -29,7 +29,7 @@ from groq import AsyncGroq
 # ============================================================
 # LOGGING
 # ============================================================
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
@@ -41,18 +41,18 @@ log = logging.getLogger("f0rb1d")
 # ============================================================
 # CONFIG & ENV
 # ============================================================
-DISCORD_TOKEN       = os.getenv("DISCORD_BOT_TOKEN")
-GROQ_API_KEY        = os.getenv("GROQ_API_KEY")
-AI_MODEL            = os.getenv("AI_MODEL", "openai/gpt-oss-20b")
-UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY", "")
-GIPHY_API_KEY       = os.getenv("GIPHY_API_KEY", "")       # Replaces dead Tenor API
-POLLINATIONS_KEY    = os.getenv("POLLINATIONS_API_KEY", "")  # sk_* key from enter.pollinations.ai
-OCR_API_KEY         = os.getenv("OCR_API_KEY", "")         # Disabled cleanly if unset
-UPSTASH_URL         = (os.getenv("UPSTASH_REDIS_REST_URL") or "").rstrip("/")
-UPSTASH_TOKEN       = os.getenv("UPSTASH_REDIS_REST_TOKEN") or ""
-LOCAL_STORE_PATH    = os.getenv("LOCAL_STORE_PATH", "guild_configs.json")
-PORT                = int(os.getenv("PORT", "10000"))
-SYNC_COMMANDS       = os.getenv("SYNC_COMMANDS", "1") == "1"
+DISCORD_TOKEN       = (os.getenv("DISCORD_BOT_TOKEN") or "").strip()
+GROQ_API_KEY        = (os.getenv("GROQ_API_KEY") or "").strip()
+AI_MODEL            = (os.getenv("AI_MODEL") or "openai/gpt-oss-20b").strip()
+UNSPLASH_ACCESS_KEY = (os.getenv("UNSPLASH_ACCESS_KEY") or "").strip()
+GIPHY_API_KEY       = (os.getenv("GIPHY_API_KEY") or "").strip()
+POLLINATIONS_KEY    = (os.getenv("POLLINATIONS_API_KEY") or "").strip()
+OCR_API_KEY         = (os.getenv("OCR_API_KEY") or "").strip()
+UPSTASH_URL         = (os.getenv("UPSTASH_REDIS_REST_URL") or "").strip().rstrip("/")
+UPSTASH_TOKEN       = (os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+LOCAL_STORE_PATH    = (os.getenv("LOCAL_STORE_PATH") or "guild_configs.json").strip()
+PORT                = int((os.getenv("PORT") or "10000").strip())
+SYNC_COMMANDS       = (os.getenv("SYNC_COMMANDS") or "1").strip() == "1"
 
 if not DISCORD_TOKEN:
     log.critical("DISCORD_BOT_TOKEN is missing. Exiting.")
@@ -68,6 +68,7 @@ INFO_COLOR    = 0x3498DB
 BRAND_FOOTER  = "F0RB1D"
 
 AI_MAX_TOKENS        = 450
+AI_SHORT_MAX_TOKENS  = 300        # Gives reasoning models room for short greetings/revives
 AI_TIMEOUT_S         = 15
 OCR_TIMEOUT_S        = 6
 DRAW_TIMEOUT_S       = 25
@@ -169,7 +170,7 @@ class SessionManager:
             self._s = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=15),
                 connector=connector,
-                headers={"User-Agent": "F0RB1D-Bot/4.0"},
+                headers={"User-Agent": "F0RB1D-Bot/4.1"},
             )
         return self._s
 
@@ -203,7 +204,7 @@ class Breaker:
             log.warning("Circuit breaker OPEN: %s (%ds)", self.name, self.timeout)
 
     def status_str(self) -> str:
-        return "🟢" if self.ok() else f"🔴({int(self.open_until - time.time())}s)"
+        return "🟢" if self.ok() else f"🔴({max(1, int(self.open_until - time.time()))}s)"
 
 ai_breaker       = Breaker("groq", 3, 60)
 unsplash_breaker = Breaker("unsplash", 5, 120)
@@ -238,7 +239,7 @@ _guild_cache: Dict[int, Dict[str, Any]] = {}
 _guild_dirty: Set[int] = set()
 _guild_loaded: Set[int] = set()
 _loading_locks: Dict[int, asyncio.Lock] = {}
-_last_drop: Dict[Tuple[int, str, int], float] = {}  # (gid, feat, cid) -> ts (RAM only!)
+_last_drop: Dict[Tuple[int, str, int], float] = {}  # RAM only (zero Redis churn)
 _local_disk_data: Dict[str, Any] = {}
 _local_disk_loaded = False
 
@@ -251,7 +252,7 @@ def _normalize_guild_cfg(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
         for cid, val in (cfg.get(k) or {}).items():
             try:
                 entry = copy.deepcopy(val) if isinstance(val, dict) else {}
-                entry.pop("last_drop", None)  # Never persist ticker timestamps
+                entry.pop("last_drop", None)
                 cleaned[int(cid)] = entry
             except (ValueError, TypeError):
                 continue
@@ -290,7 +291,6 @@ def get_loaded_config(guild_id: int) -> Optional[Dict[str, Any]]:
     return _guild_cache.get(guild_id)
 
 def set_guild_config(guild_id: int, cfg: Dict[str, Any]) -> bool:
-    """Only accept writes for verified loaded guilds — prevents wiping Redis on error."""
     if guild_id not in _guild_loaded:
         log.warning("Refused write for unloaded guild %s", guild_id)
         return False
@@ -301,7 +301,7 @@ def set_guild_config(guild_id: int, cfg: Dict[str, Any]) -> bool:
 async def load_guild_config(guild_id: int) -> Optional[Dict[str, Any]]:
     """
     Load config from Upstash (or local JSON if Upstash unset).
-    Returns None on upstream failure WITHOUT marking guild loaded (zero data-wipe risk).
+    Returns None on upstream failure WITHOUT marking loaded (zero data-wipe risk).
     """
     global _local_disk_data, _local_disk_loaded
 
@@ -364,7 +364,6 @@ async def flush_guilds():
             _guild_dirty.update(batch)
         return
 
-    # Single batched Upstash pipeline request (minimizes HTTP overhead & egress)
     commands = [
         ["SET", f"guild:{gid}", json.dumps(_guild_cache[gid], separators=(",", ":"))]
         for gid in batch
@@ -458,7 +457,6 @@ def prune_trackers():
     while global_draw_calls and now - global_draw_calls[0] > 3600:
         global_draw_calls.popleft()
 
-    # Evict expired media cache entries
     for key, (ts, _) in list(_unsplash_cache.items()):
         if now - ts > UNSPLASH_CACHE_TTL:
             _unsplash_cache.pop(key, None)
@@ -466,7 +464,6 @@ def prune_trackers():
         if now - ts > MEDIA_CACHE_TTL:
             _giphy_cache.pop(key, None)
 
-    # Evict orphaned _last_drop timestamps
     for tkey in list(_last_drop.keys()):
         gid, feat, cid = tkey
         cfg = _guild_cache.get(gid)
@@ -529,9 +526,9 @@ async def ai_chat(messages: List[Dict[str, str]], max_tokens: int = AI_MAX_TOKEN
             "max_completion_tokens": max_tokens,
             "temperature": 0.7,
         }
-        # Keep GPT-OSS reasoning fast & prevent reasoning from burning all output tokens
         if "gpt-oss" in AI_MODEL.lower():
             kwargs["reasoning_effort"] = "low"
+            kwargs["include_reasoning"] = False
 
         resp = await asyncio.wait_for(
             ai_client.chat.completions.create(**kwargs),
@@ -628,7 +625,6 @@ async def fetch_unsplash(
         return random.choice(pool) if pool else None
 
 async def fetch_giphy(query: str, exclude: Optional[Set[str]] = None) -> Optional[str]:
-    """Replaces deprecated Tenor API. Uses compact messaging_non_clips bundle."""
     now = time.time()
     cached = _giphy_cache.get(query)
     pool: List[str] = []
@@ -679,7 +675,6 @@ async def fetch_giphy(query: str, exclude: Optional[Set[str]] = None) -> Optiona
         return random.choice(pool) if pool else None
 
 async def fetch_meme(exclude: Optional[Set[str]] = None) -> Optional[str]:
-    """SFW-enforced meme fetcher with circuit breaker."""
     if not meme_breaker.ok():
         return None
     s = await sessions.get()
@@ -703,10 +698,6 @@ async def fetch_meme(exclude: Optional[Set[str]] = None) -> Optional[str]:
     return None
 
 async def fetch_pollinations_image(prompt: str) -> Optional[Tuple[bytes, str]]:
-    """
-    Authenticated image generation via gen.pollinations.ai.
-    Streams with strict byte cap + 512x512 resolution to protect Render's 5GB/mo quota.
-    """
     if not POLLINATIONS_KEY or not draw_breaker.ok():
         return None
     now = time.time()
@@ -750,9 +741,12 @@ async def fetch_pollinations_image(prompt: str) -> Optional[Tuple[bytes, str]]:
 # ============================================================
 intents = discord.Intents.none()
 intents.guilds = True
-intents.members = True           # Required for welcome/leave & /dm-all
+intents.members = True
 intents.guild_messages = True
-intents.message_content = True   # Required for AI auto-reply & mention prompts
+intents.message_content = True
+
+shutdown_event: Optional[asyncio.Event] = None
+_backoff_seconds = 60
 
 class F0RB1DBot(discord.Client):
     def __init__(self):
@@ -760,17 +754,18 @@ class F0RB1DBot(discord.Client):
             intents=intents,
             allowed_mentions=SAFE_MENTIONS,
             max_messages=100,
-            chunk_guilds_at_startup=False,  # Saves massive Render startup egress
+            chunk_guilds_at_startup=False,
         )
         self.tree = app_commands.CommandTree(self)
         self.started_at = time.time()
+        self._commands_synced = False
 
     async def setup_hook(self):
-        # Register global persistent view (survives restarts, zero ViewStore leak)
         self.add_view(HelpView(persistent=True))
-        if SYNC_COMMANDS:
+        if SYNC_COMMANDS and not self._commands_synced:
             try:
                 synced = await self.tree.sync()
+                self._commands_synced = True
                 log.info("Synced %d application commands", len(synced))
             except Exception as e:
                 log.error("Command sync failed: %s", e)
@@ -793,7 +788,6 @@ async def ensure_guild_config(
         return None
     if gid in _guild_loaded:
         return _guild_cache[gid]
-    # Defer immediately before awaiting Redis so Discord's 3s window never expires
     if not interaction.response.is_done():
         if interaction.type == discord.InteractionType.component:
             await interaction.response.defer()
@@ -863,7 +857,7 @@ async def build_greeting(member: discord.Member, cfg: Dict[str, Any], kind: str 
     else:
         prompt = f"User {member.name} left {member.guild.name}. Short chill goodbye, funny. Max 15 words."
         prefix = f"Damn, **{member.name}** dipped. "
-    msg = await ai_chat([{"role": "user", "content": prompt}], max_tokens=150)
+    msg = await ai_chat([{"role": "user", "content": prompt}], max_tokens=AI_SHORT_MAX_TOKENS)
     if not msg:
         msg = "Welcome to the network!" if kind == "welcome" else "Peace out."
     return prefix + msg
@@ -920,7 +914,7 @@ async def fire_chat_drop(guild_id: int, cid: int, cfg: Dict[str, Any]):
         return
     msg = await ai_chat(
         [{"role": "user", "content": "Short single-sentence Discord message. Chill gamer bro, bored. Max 15 words. No emojis."}],
-        max_tokens=150,
+        max_tokens=AI_SHORT_MAX_TOKENS,
     )
     if not msg:
         return
@@ -1088,8 +1082,6 @@ class HelpView(discord.ui.View):
         *,
         persistent: bool = False,
     ):
-        # Sent views expire locally after 120s so ViewStore stays lean;
-        # clicks after 120s or after a restart seamlessly route to the global persistent instance.
         super().__init__(timeout=None if persistent else 120)
         for row_idx, row in enumerate(self.LAYOUT):
             for key in row:
@@ -1119,7 +1111,9 @@ class HelpView(discord.ui.View):
             cfg = await ensure_guild_config(interaction)
             if cfg is None:
                 await reply_interaction(
-                    interaction, embed=err_embed("Storage temporarily unavailable. Try again in a moment."), ephemeral=True
+                    interaction,
+                    embed=err_embed("Storage temporarily unavailable. Try again in a moment."),
+                    ephemeral=True,
                 )
                 return
 
@@ -1665,7 +1659,7 @@ async def status_cmd(interaction: discord.Interaction):
     await reply_interaction(interaction, embed=e)
 
 # ============================================================
-# ERROR HANDLER (Never leaks raw tracebacks or crashes on deferred)
+# ERROR HANDLER
 # ============================================================
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
@@ -1688,6 +1682,9 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # ============================================================
 @tasks.loop(seconds=30)
 async def master_tickers():
+    if not bot.is_ready():
+        await flush_guilds()
+        return
     now = time.time()
     for guild_id in list(_guild_loaded):
         cfg = _guild_cache.get(guild_id)
@@ -1696,7 +1693,6 @@ async def master_tickers():
         for feat in TIMED_FEATURES:
             for cid, c in list(cfg.get(feat, {}).items()):
                 tkey = (guild_id, feat, cid)
-                # Seed on first tick after restart so nothing burst-fires (zero Redis writes!)
                 last = _last_drop.setdefault(tkey, now)
                 interval = max(60, int(c.get("interval", 3600)))
                 if now - last >= interval:
@@ -1736,6 +1732,8 @@ async def _prune_error(error: BaseException):
 # ============================================================
 @bot.event
 async def on_ready():
+    global _backoff_seconds
+    _backoff_seconds = 60
     log.info("Connected as %s (%s) across %d guilds", bot.user, bot.user.id, len(bot.guilds))
     unloaded = [g.id for g in bot.guilds if g.id not in _guild_loaded]
     if unloaded:
@@ -1829,7 +1827,6 @@ def _trim_history(hist: List[Dict[str, str]]) -> List[Dict[str, str]]:
     if len(hist) <= MAX_HISTORY:
         return hist
     trimmed = [hist[0]] + hist[-(MAX_HISTORY - 1):]
-    # Keep strict user/assistant alternation after system message
     if len(trimmed) > 1 and trimmed[1]["role"] == "assistant":
         trimmed.pop(1)
     return trimmed
@@ -1999,30 +1996,38 @@ async def start_health() -> web.AppRunner:
         return web.Response(text="F0RB1D: ONLINE")
 
     async def _health(_: web.Request) -> web.Response:
-        if bot.is_closed():
+        if shutdown_event and shutdown_event.is_set():
             return web.json_response({"status": "closing"}, status=503)
         return web.json_response(
-            {"status": "ok", "guilds": len(bot.guilds), "uptime_s": int(time.time() - bot.started_at)}
+            {
+                "status": "ok" if bot.is_ready() else "connecting",
+                "guilds": len(bot.guilds),
+                "uptime_s": int(time.time() - bot.started_at),
+            }
         )
 
     app = web.Application()
     app.router.add_get("/", _root)
     app.router.add_get("/health", _health)
-    runner = web.AppRunner(app, access_log=None)  # Quiet logs on Render
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     log.info("Health server listening on :%d", PORT)
     return runner
 
 # ============================================================
-# ENTRYPOINT (Graceful SIGTERM / SIGINT flush)
+# ENTRYPOINT (Cloudflare 429 Backoff + Graceful SIGTERM Flush)
 # ============================================================
 async def main():
+    global shutdown_event, _backoff_seconds
+    shutdown_event = asyncio.Event()
     runner = await start_health()
     loop = asyncio.get_running_loop()
 
     def _request_shutdown(sig_name: str):
         log.info("Received %s — shutting down gracefully...", sig_name)
+        if shutdown_event:
+            shutdown_event.set()
         if not bot.is_closed():
             spawn_task(bot.close())
 
@@ -2030,15 +2035,42 @@ async def main():
         try:
             loop.add_signal_handler(sig, _request_shutdown, sig.name)
         except NotImplementedError:
-            pass  # Windows local dev fallback
+            pass
 
     try:
-        await bot.start(DISCORD_TOKEN)
+        while not shutdown_event.is_set():
+            try:
+                await bot.start(DISCORD_TOKEN)
+                break
+            except discord.LoginFailure:
+                log.critical("Invalid DISCORD_BOT_TOKEN — regenerate and update it in Render Environment.")
+                sys.exit(1)
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+                status = getattr(e, "status", None)
+                if isinstance(e, discord.HTTPException) and status is not None and status < 500 and status != 429:
+                    raise
+                wait = min(_backoff_seconds, 600) + random.uniform(5, 25)
+                log.warning(
+                    "Discord/Cloudflare connection blocked (%s) — backing off %.0fs",
+                    f"HTTP {status}" if status else type(e).__name__,
+                    wait,
+                )
+                if not bot.is_closed():
+                    await bot.close()
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+                if not shutdown_event.is_set():
+                    bot.clear()
+                    _backoff_seconds = min(_backoff_seconds * 2, 600)
     finally:
         if master_tickers.is_running():
             master_tickers.cancel()
         if prune_ticker.is_running():
             prune_ticker.cancel()
+        if not bot.is_closed():
+            await bot.close()
         await flush_guilds()
         await sessions.close()
         await runner.cleanup()
