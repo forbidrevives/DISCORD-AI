@@ -2062,6 +2062,7 @@ async def main():
                 except asyncio.TimeoutError:
                     pass
                 if not shutdown_event.is_set():
+                    bot.http.connector = discord.utils.MISSING
                     bot.clear()
                     _backoff_seconds = min(_backoff_seconds * 2, 600)
     finally:
