@@ -1,17 +1,17 @@
 """
-F0RB1D Bot v5.0 — Apex Edition (Zero-Hang Production Build)
+F0RB1D Bot v5.1 — Apex Sovereign Edition (Hardened Multi-Use Production Build)
 Created strictly by FORB1D.
 - Zero-Hang Engine: 15s keep-alive socket recycling + active Gateway Watchdog + 503 stall health
-- AI Core: 3-tier failover (hidden model IDs), Creator Shield, Vibes, Server Brain, /tldr, Context Apps
-- Auto-Drops: Instant first drop + scheduled drops (Debate Polls, Memes, Icons, PFPs, Banners)
-- Security & Mod: Anti-Nuke (audit-log guard + whitelist), Auto-Guard, /mod suite
-- Community: Persistent Self-Roles, Support Tickets + AI Summary, Modal /announce, Giveaways
-- Retention: Lightweight XP/Levels + Role Rewards, Interactive Mini-Games, /info & /snipe
+- AI Core: 3-tier failover (hidden model IDs), Creator Shield, Vibes, Server Brain, /ask, /tldr, Apps
+- Smart Chatter Economy: Anti-farm XP & FORB1D Credits (FC), /daily streaks, /vault shop & titles,
+  atomic escrow PvP duels, 7-day alt-account gate, and runtime dangerous-role escalation blocking
+- VC Music Engine: Safe yt-dlp + FFmpeg streaming with 5-minute empty-VC / idle auto-leave
+- Security & Server Systems: Anti-Nuke, Auto-Guard, /mod, Self-Roles, AI Tickets, Giveaways, /drops
 """
 
 import asyncio
 import copy
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import io
@@ -20,6 +20,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import signal
 import sys
 import time
@@ -34,6 +35,22 @@ import discord
 from discord import app_commands
 from discord.ext import tasks
 from groq import AsyncGroq
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
+try:
+    import nacl  # noqa: F401
+    _VOICE_CRYPTO_OK = True
+except ImportError:
+    _VOICE_CRYPTO_OK = False
+
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
 
 # ============================================================
 # LOGGING
@@ -71,14 +88,26 @@ if not DISCORD_TOKEN:
 if UPSTASH_URL and not UPSTASH_TOKEN:
     log.warning("UPSTASH_REDIS_REST_URL is set without UPSTASH_REDIS_REST_TOKEN — Upstash requests will fail.")
 
-# Deduplicated ordered AI failover chain (internal only — never exposed to Discord users)
 AI_MODEL_CHAIN: List[str] = []
 for _m in [AI_MODEL] + [x.strip() for x in AI_FALLBACK_RAW.split(",") if x.strip()]:
     if _m and _m not in AI_MODEL_CHAIN:
         AI_MODEL_CHAIN.append(_m)
 
+def _detect_ffmpeg() -> Optional[str]:
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    if imageio_ffmpeg is not None:
+        try:
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return None
+    return None
+
+FFMPEG_EXE = _detect_ffmpeg()
+
 # ============================================================
-# UNIFIED F0RB1D DESIGN SYSTEM & BUDGETS
+# UNIFIED F0RB1D DESIGN SYSTEM, ECONOMY & SECURITY BUDGETS
 # ============================================================
 BRAND_COLOR   = 0xFF2A4B   # F0RB1D Crimson
 CARD_COLOR    = 0x11131A   # Deep Obsidian
@@ -88,6 +117,8 @@ ERROR_COLOR   = 0xEF4444   # Alert Red
 INFO_COLOR    = 0x38BDF8   # Electric Cyan
 SHIELD_COLOR  = 0xF59E0B   # Amber Shield
 BRAND_FOOTER  = "F0RB1D // CORE"
+CURRENCY_NAME = "FORB1D Credits"
+CURRENCY_SYM  = "⚡ FC"
 
 AI_MAX_TOKENS        = 480
 AI_SHORT_MAX_TOKENS  = 220
@@ -95,17 +126,18 @@ AI_TIMEOUT_S         = 14.0
 GREETING_TIMEOUT_S   = 5.5
 OCR_TIMEOUT_S        = 6
 DRAW_TIMEOUT_S       = 25
-MAX_HISTORY          = 7          # Exact: 1 system + 3 (user, assistant) pairs
+MAX_HISTORY          = 7
 MAX_TRACKED_USERS    = 1000
 MAX_MESSAGE_CHARS    = 1500
 MAX_BRAIN_CHARS      = 1500
-MAX_XP_USERS_GUILD   = 500
+MAX_ECON_USERS_GUILD = 500
 MAX_GIVEAWAYS_GUILD  = 15
+MAX_SHOP_ROLES_GUILD = 15
 AI_CALL_WINDOW       = 60
 GLOBAL_AI_LIMIT      = 35
 GLOBAL_DRAW_LIMIT_HR = 20
-MAX_DRAW_BYTES       = 1_500_000  # 1.5 MB cap
-MAX_SAY_FILE_BYTES   = 5_000_000  # 5 MB cap
+MAX_DRAW_BYTES       = 1_500_000
+MAX_SAY_FILE_BYTES   = 5_000_000
 MEDIA_CACHE_TTL      = 3600
 UNSPLASH_CACHE_TTL   = 7200
 MEDIA_CACHE_MAX_KEYS = 32
@@ -113,7 +145,28 @@ MEDIA_POOL_SIZE      = 30
 RECENT_MEDIA_PER_GLD = 18
 PRUNE_INTERVAL_S     = 300
 SNIPE_TTL_S          = 300
-XP_COOLDOWN_S        = 60
+
+# Anti-Exploit Economy Constants
+CHAT_REWARD_COOLDOWN_S = 60
+DAILY_COOLDOWN_S       = 22 * 3600
+STREAK_GRACE_S         = 48 * 3600
+DAILY_CHAT_XP_CAP      = 1500
+DAILY_CHAT_FC_CAP      = 1000
+DAILY_GAME_FC_CAP      = 500
+DAILY_SEND_FC_CAP      = 25_000
+MAX_WALLET_FC          = 10_000_000
+MIN_DUEL_WAGER         = 50
+MAX_DUEL_WAGER         = 10_000
+MIN_ALT_AGE_DAYS       = 7
+
+# Music Safety Constants
+MUSIC_IDLE_LEAVE_S   = 300        # Exact 5 minutes auto-leave
+MUSIC_MAX_QUEUE      = 25
+MUSIC_MAX_DURATION_S = 900        # 15 min cap (free-tier safe)
+MUSIC_ALLOWED_HOSTS  = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtu.be", "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com",
+}
 
 SAFE_MENTIONS = discord.AllowedMentions(
     everyone=False, roles=False, users=False, replied_user=True
@@ -147,6 +200,15 @@ FEATURE_ICONS = {
     "female_pfp": "🌸",
     "banner": "🎬",
     "ai": "🤖",
+}
+
+BUILT_IN_TITLES: Dict[str, Tuple[str, int, str]] = {
+    "runner":    ("⚡ Core Runner",   300,  "Entry-level F0RB1D operator badge"),
+    "demon":     ("🔥 Chat Demon",    900,  "For unstoppable active chatters"),
+    "vanguard":  ("🛡️ Vanguard",     1800, "Trusted server protector title"),
+    "syndicate": ("👑 Syndicate",     3500, "High-status server elite flex"),
+    "phantom":   ("💀 Phantom",       6000, "Rare stealth shadow badge"),
+    "apex":      ("🌌 Apex Legend",  12000, "Top-tier F0RB1D sovereign flex"),
 }
 
 AI_VIBES: Dict[str, Tuple[str, str]] = {
@@ -207,6 +269,7 @@ SCAM_DOMAIN_RE = re.compile(
     r"(?:discorcl|dlscord|discrod|discord-nitro|nitro-gift|stearncommunity|steamcommunnity|steamcommunity\.ru)",
     re.IGNORECASE,
 )
+ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 
 GUILD_DEFAULT: Dict[str, Any] = {
     "welcome": {},
@@ -234,7 +297,7 @@ GUILD_DEFAULT: Dict[str, Any] = {
     "antinuke": {
         "enabled": False,
         "threshold": 3,
-        "action": "strip",   # strip | kick | ban
+        "action": "strip",
         "log_channel": None,
         "whitelist": [],
     },
@@ -243,17 +306,18 @@ GUILD_DEFAULT: Dict[str, Any] = {
         "log_channel": None,
         "ai_assist": True,
     },
-    "xp": {
+    "econ": {
         "enabled": True,
         "announce": False,
-        "users": {},         # {str(uid): int_xp}
-        "rewards": {},       # {str(level): int_role_id}
+        "users": {},         # {uid_str: user_profile_dict}
+        "rewards": {},       # {level_str: role_id}
+        "shop_roles": {},    # {role_id_str: {"price": int, "desc": str}}
     },
-    "giveaways": {},         # {gw_id: {...}}
+    "giveaways": {},
 }
 
 # ============================================================
-# EMBED & UI HELPERS (Clean on Phone, Tablet & PC)
+# EMBED, SECURITY & UTILITY HELPERS
 # ============================================================
 def brand_embed(
     title: Optional[str] = None,
@@ -284,6 +348,12 @@ def shield_embed(msg: str, footer: str = "F0RB1D // PROTECTION") -> discord.Embe
     e.set_footer(text=footer)
     return e
 
+def utc_day_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def account_age_days(user: Union[discord.Member, discord.User]) -> float:
+    return (discord.utils.utcnow() - user.created_at).total_seconds() / 86400.0
+
 def is_valid_http_url(url: Optional[str]) -> bool:
     if not url:
         return True
@@ -294,6 +364,24 @@ def is_valid_http_url(url: Optional[str]) -> bool:
         return parsed.scheme in ("http", "https") and bool(parsed.netloc)
     except Exception:
         return False
+
+def is_dangerous_role(role: discord.Role) -> bool:
+    """Blocks privilege escalation via shop roles, XP rewards, or self-role panels."""
+    if role.is_default() or role.managed:
+        return True
+    p = role.permissions
+    return any((
+        p.administrator,
+        p.manage_guild,
+        p.manage_roles,
+        p.manage_channels,
+        p.ban_members,
+        p.kick_members,
+        p.manage_webhooks,
+        p.mention_everyone,
+        p.moderate_members,
+        p.manage_messages,
+    ))
 
 def can_send_in(ch, *, need_embed: bool = False, need_files: bool = False) -> bool:
     if ch is None or not hasattr(ch, "guild") or ch.guild is None or ch.guild.me is None:
@@ -308,7 +396,6 @@ def can_send_in(ch, *, need_embed: bool = False, need_files: bool = False) -> bo
     return True
 
 def parse_duration(raw: str) -> Optional[int]:
-    """Parses 30s, 10m, 2h, 7d into seconds (min 10s, max 28d)."""
     m = re.fullmatch(r"\s*(\d+)\s*([smhdSMHD])\s*", raw or "")
     if not m:
         return None
@@ -321,6 +408,7 @@ def parse_duration(raw: str) -> Optional[int]:
     return secs
 
 def format_duration(secs: int) -> str:
+    secs = max(0, int(secs))
     if secs >= 86400 and secs % 86400 == 0:
         return f"{secs // 86400}d"
     if secs >= 3600 and secs % 3600 == 0:
@@ -328,6 +416,12 @@ def format_duration(secs: int) -> str:
     if secs >= 60 and secs % 60 == 0:
         return f"{secs // 60}m"
     return f"{secs}s"
+
+def fmt_track_time(secs: int) -> str:
+    secs = max(0, int(secs))
+    m, s = divmod(secs, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 def xp_to_level(xp: int) -> int:
     return int((max(0, xp) / 75) ** 0.5)
@@ -354,16 +448,10 @@ def can_moderate(actor: discord.Member, target: discord.Member, me: discord.Memb
     return None
 
 class MediaLinkView(discord.ui.View):
-    """Native link button under media drops (links stay clickable permanently)."""
     def __init__(self, url: str, label: str = "Download HD", emoji: str = "⬇️"):
         super().__init__(timeout=180)
         self.add_item(
-            discord.ui.Button(
-                label=label,
-                style=discord.ButtonStyle.link,
-                url=url,
-                emoji=emoji,
-            )
+            discord.ui.Button(label=label, style=discord.ButtonStyle.link, url=url, emoji=emoji)
         )
 
 # ============================================================
@@ -392,7 +480,7 @@ class SessionManager:
             self._s = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=15),
                 connector=connector,
-                headers={"User-Agent": "F0RB1D-Bot/5.0"},
+                headers={"User-Agent": "F0RB1D-Bot/5.1"},
             )
         return self._s
 
@@ -470,6 +558,7 @@ _guild_cache: Dict[int, Dict[str, Any]] = {}
 _guild_dirty: Set[int] = set()
 _guild_loaded: Set[int] = set()
 _loading_locks: Dict[int, asyncio.Lock] = {}
+_econ_locks: Dict[int, asyncio.Lock] = {}
 _flush_lock: Optional[asyncio.Lock] = None
 _last_drop: Dict[Tuple[int, str, int], float] = {}
 _local_disk_data: Dict[str, Any] = {}
@@ -481,9 +570,59 @@ def _get_flush_lock() -> asyncio.Lock:
         _flush_lock = asyncio.Lock()
     return _flush_lock
 
+def _get_econ_lock(guild_id: int) -> asyncio.Lock:
+    lock = _econ_locks.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _econ_locks[guild_id] = lock
+    return lock
+
+def _normalize_user_econ(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, int):
+        # Seamless migration from v5.0 integer XP
+        raw = {"xp": max(0, raw)}
+    d = raw if isinstance(raw, dict) else {}
+    owned = [t for t in (d.get("owned") or []) if isinstance(t, str) and t in BUILT_IN_TITLES]
+    title = d.get("title") if d.get("title") in owned else ""
+    return {
+        "xp": max(0, int(d.get("xp", 0))),
+        "fc": max(0, min(MAX_WALLET_FC, int(d.get("fc", 0)))),
+        "msgs": max(0, int(d.get("msgs", 0))),
+        "daily_ts": float(d.get("daily_ts", 0.0)),
+        "streak": max(0, int(d.get("streak", 0))),
+        "title": title,
+        "owned": list(dict.fromkeys(owned)),
+        "day": str(d.get("day") or ""),
+        "day_chat_xp": max(0, int(d.get("day_chat_xp", 0))),
+        "day_chat_fc": max(0, int(d.get("day_chat_fc", 0))),
+        "day_game_fc": max(0, int(d.get("day_game_fc", 0))),
+        "day_sent_fc": max(0, int(d.get("day_sent_fc", 0))),
+    }
+
+def _roll_user_day(u: Dict[str, Any]):
+    today = utc_day_str()
+    if u.get("day") != today:
+        u["day"] = today
+        u["day_chat_xp"] = 0
+        u["day_chat_fc"] = 0
+        u["day_game_fc"] = 0
+        u["day_sent_fc"] = 0
+
 def _normalize_guild_cfg(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
     cfg.pop("dm_all_last_used", None)
+
+    # Migrate legacy v5.0 "xp" block into "econ"
+    old_xp = cfg.pop("xp", None)
+    if isinstance(old_xp, dict) and "econ" not in cfg:
+        cfg["econ"] = {
+            "enabled": bool(old_xp.get("enabled", True)),
+            "announce": bool(old_xp.get("announce", False)),
+            "users": {str(k): _normalize_user_econ(v) for k, v in (old_xp.get("users") or {}).items()},
+            "rewards": dict(old_xp.get("rewards") or {}),
+            "shop_roles": {},
+        }
+
     for k, v in GUILD_DEFAULT.items():
         if isinstance(v, dict):
             cur = cfg.get(k)
@@ -521,7 +660,6 @@ def _normalize_guild_cfg(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
             continue
     cfg["ai_channels"] = ai_chs
 
-    # Normalize anti-nuke whitelist
     wl: List[int] = []
     for uid in cfg["antinuke"].get("whitelist") or []:
         try:
@@ -532,11 +670,15 @@ def _normalize_guild_cfg(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
             continue
     cfg["antinuke"]["whitelist"] = wl
 
-    # Normalize XP dicts
-    if not isinstance(cfg["xp"].get("users"), dict):
-        cfg["xp"]["users"] = {}
-    if not isinstance(cfg["xp"].get("rewards"), dict):
-        cfg["xp"]["rewards"] = {}
+    econ = cfg["econ"]
+    if not isinstance(econ.get("users"), dict):
+        econ["users"] = {}
+    else:
+        econ["users"] = {str(uid): _normalize_user_econ(val) for uid, val in econ["users"].items()}
+    if not isinstance(econ.get("rewards"), dict):
+        econ["rewards"] = {}
+    if not isinstance(econ.get("shop_roles"), dict):
+        econ["shop_roles"] = {}
     if not isinstance(cfg.get("giveaways"), dict):
         cfg["giveaways"] = {}
 
@@ -713,7 +855,12 @@ def cleanup_guild_memory(guild_id: int):
     _guild_loaded.discard(guild_id)
     _guild_dirty.discard(guild_id)
     _loading_locks.pop(guild_id, None)
+    _econ_locks.pop(guild_id, None)
+    _active_duels.pop(guild_id, None)
     _guild_recent_media.pop(guild_id, None)
+    ms = _music_sessions.pop(guild_id, None)
+    if ms:
+        ms.cancel_idle()
     for tkey in [k for k in _last_drop if k[0] == guild_id]:
         _last_drop.pop(tkey, None)
     for key in [k for k in chat_history if k[0] == guild_id]:
@@ -721,9 +868,11 @@ def cleanup_guild_memory(guild_id: int):
         _chat_locks.pop(key, None)
     for key in [k for k in _snipe_cache if k[0] == guild_id]:
         _snipe_cache.pop(key, None)
+    for key in [k for k in _channel_last_author if k[0] == guild_id]:
+        _channel_last_author.pop(key, None)
     for store in (
         user_cooldowns, user_spam_warned, user_ai_calls, user_strikes,
-        user_recent_msgs, _xp_cooldowns, _nuke_events, _nuke_punished,
+        user_recent_msgs, _chat_reward_cd, _chat_recent_hashes, _nuke_events, _nuke_punished,
     ):
         for key in [k for k in store if k[0] == guild_id]:
             store.pop(key, None)
@@ -738,9 +887,12 @@ user_spam_warned: OrderedDict[Tuple[int, int], float] = OrderedDict()
 user_ai_calls: OrderedDict[Tuple[int, int], deque] = OrderedDict()
 user_strikes: OrderedDict[Tuple[int, int], Dict[str, Any]] = OrderedDict()
 user_recent_msgs: OrderedDict[Tuple[int, int], deque] = OrderedDict()
-_xp_cooldowns: OrderedDict[Tuple[int, int], float] = OrderedDict()
+_chat_reward_cd: OrderedDict[Tuple[int, int], float] = OrderedDict()
+_chat_recent_hashes: OrderedDict[Tuple[int, int], deque] = OrderedDict()
+_channel_last_author: OrderedDict[Tuple[int, int], Tuple[int, int]] = OrderedDict()  # (gid, cid) -> (uid, streak)
 _snipe_cache: OrderedDict[Tuple[int, int], Dict[str, Any]] = OrderedDict()
 _poll_votes: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+_active_duels: Dict[int, Set[int]] = {}
 _nuke_events: Dict[Tuple[int, int], deque] = {}
 _nuke_punished: Dict[Tuple[int, int], float] = {}
 
@@ -769,8 +921,8 @@ def _get_guild_recent(guild_id: int) -> deque:
 def prune_trackers():
     now = time.time()
     for od in (
-        chat_history, user_cooldowns, user_spam_warned,
-        user_recent_msgs, user_strikes, _xp_cooldowns,
+        chat_history, user_cooldowns, user_spam_warned, user_recent_msgs,
+        user_strikes, _chat_reward_cd, _chat_recent_hashes, _channel_last_author,
     ):
         while len(od) > MAX_TRACKED_USERS:
             evicted_key, _ = od.popitem(last=False)
@@ -894,7 +1046,6 @@ async def ai_chat(
     max_attempts: Optional[int] = None,
     temperature: float = 0.74,
 ) -> Optional[str]:
-    """Automatic 3-tier failover across AI_MODEL_CHAIN without leaking model IDs."""
     global _active_ai_tier
     if ai_client is None or not AI_MODEL_CHAIN or not ai_breaker.ok():
         return None
@@ -1140,7 +1291,377 @@ async def fetch_pollinations_image(prompt: str) -> Optional[Tuple[bytes, str]]:
         return None
 
 # ============================================================
-# INTERACTION HELPERS
+# VC MUSIC ENGINE (Safe yt-dlp + FFmpeg + 5-Min Auto-Leave)
+# ============================================================
+FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+FFMPEG_OPTS = "-vn"
+
+def _sanitize_music_query(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    q = (raw or "").strip()
+    if not q or len(q) > 250:
+        return None, "Provide a song name or YouTube/SoundCloud URL (max 250 chars)."
+    if any(ch in q for ch in ("\n", "\r", "\x00")):
+        return None, "Invalid characters in song query."
+
+    lower = q.lower()
+    if "://" in q or lower.startswith(("file:", "ftp:", "data:", "javascript:")):
+        parsed = urllib.parse.urlparse(q)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in MUSIC_ALLOWED_HOSTS:
+            return None, "Only **YouTube** and **SoundCloud** links (or plain song search queries) are allowed."
+        return q, None
+
+    # Strip leading hyphens so yt-dlp never parses user text as CLI flags
+    clean_search = q.lstrip("-").strip()
+    if not clean_search:
+        return None, "Enter a valid song title or artist."
+    return f"ytsearch1:{clean_search}", None
+
+def _extract_track_sync(target: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if yt_dlp is None:
+        return None, "Music dependency (`yt-dlp`) is not installed on this host."
+    opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "default_search": "ytsearch1",
+        "source_address": "0.0.0.0",
+        "socket_timeout": 10,
+        "extract_flat": False,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+            if not info:
+                return None, "No matching track found."
+            if "entries" in info:
+                entries = [e for e in (info.get("entries") or []) if e]
+                if not entries:
+                    return None, "No matching track found."
+                info = entries[0]
+            if info.get("is_live"):
+                return None, "Livestreams are disabled to protect server bandwidth."
+            duration = int(info.get("duration") or 0)
+            if duration > MUSIC_MAX_DURATION_S:
+                return None, f"Track exceeds the **{MUSIC_MAX_DURATION_S // 60}-minute** limit."
+            stream_url = info.get("url")
+            if not stream_url:
+                return None, "Could not extract an audio stream for that track."
+            return {
+                "title": str(info.get("title") or "Unknown Track")[:120],
+                "webpage_url": str(info.get("webpage_url") or target),
+                "stream_url": stream_url,
+                "duration": duration,
+                "thumbnail": info.get("thumbnail") if is_valid_http_url(info.get("thumbnail")) else None,
+                "fetched_at": time.time(),
+            }, None
+    except Exception as e:
+        log.warning("yt-dlp extract failed: %s", e)
+        return None, "Could not load that track right now — try a different query or link."
+
+class MusicSession:
+    def __init__(self, client: discord.Client, guild_id: int):
+        self.client = client
+        self.guild_id = guild_id
+        self.queue: deque[Dict[str, Any]] = deque()
+        self.current: Optional[Dict[str, Any]] = None
+        self.volume: float = 0.5
+        self.text_channel_id: Optional[int] = None
+        self._idle_task: Optional[asyncio.Task] = None
+        self._play_lock = asyncio.Lock()
+
+    def cancel_idle(self):
+        if self._idle_task and not self._idle_task.done():
+            self._idle_task.cancel()
+        self._idle_task = None
+
+    def schedule_idle_leave(self, reason: str = "5 minutes of inactivity"):
+        self.cancel_idle()
+
+        async def _timer():
+            try:
+                await asyncio.sleep(MUSIC_IDLE_LEAVE_S)
+                guild = self.client.get_guild(self.guild_id)
+                vc = guild.voice_client if guild else None
+                if not vc or not vc.is_connected():
+                    return
+                humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+                # Still active with listeners and playing? Abort leave.
+                if humans and (vc.is_playing() or vc.is_paused()):
+                    return
+                self.queue.clear()
+                self.current = None
+                await vc.disconnect(force=True)
+                ch = guild.get_channel_or_thread(self.text_channel_id) if (guild and self.text_channel_id) else None
+                if can_send_in(ch, need_embed=True):
+                    e = brand_embed(
+                        description=f"🎧 Left voice channel automatically after **{reason}**.",
+                        color=LEAVE_COLOR,
+                        footer="F0RB1D // MUSIC AUTO-LEAVE",
+                        timestamp=False,
+                    )
+                    try:
+                        await ch.send(embed=e)
+                    except discord.HTTPException:
+                        pass
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.warning("Music idle timer error (%s): %s", self.guild_id, e)
+
+        self._idle_task = spawn_task(_timer())
+
+    async def play_next(self):
+        async with self._play_lock:
+            guild = self.client.get_guild(self.guild_id)
+            vc = guild.voice_client if guild else None
+            if not vc or not vc.is_connected():
+                self.current = None
+                self.queue.clear()
+                self.cancel_idle()
+                return
+
+            if vc.is_playing() or vc.is_paused():
+                return
+
+            if not self.queue:
+                self.current = None
+                self.schedule_idle_leave("5 minutes of inactivity")
+                return
+
+            track = self.queue.popleft()
+            # Refresh stream URL if queued for >20 mins
+            if (time.time() - track.get("fetched_at", 0)) > 1200:
+                refreshed, _ = await asyncio.to_thread(_extract_track_sync, track["webpage_url"])
+                if refreshed:
+                    track["stream_url"] = refreshed["stream_url"]
+                    track["fetched_at"] = refreshed["fetched_at"]
+
+            if not FFMPEG_EXE:
+                self.current = None
+                return
+
+            self.current = track
+            self.cancel_idle()
+
+            try:
+                raw_src = discord.FFmpegPCMAudio(
+                    track["stream_url"],
+                    executable=FFMPEG_EXE,
+                    before_options=FFMPEG_BEFORE_OPTS,
+                    options=FFMPEG_OPTS,
+                )
+                source = discord.PCMVolumeTransformer(raw_src, volume=self.volume)
+            except Exception as e:
+                log.warning("FFmpeg source failed (%s): %s", self.guild_id, e)
+                self.current = None
+                spawn_task(self.play_next())
+                return
+
+            def _after(err):
+                if err:
+                    log.warning("Voice playback error (%s): %s", self.guild_id, err)
+                if not self.client.is_closed():
+                    self.client.loop.call_soon_threadsafe(lambda: spawn_task(self.play_next()))
+
+            vc.play(source, after=_after)
+
+            # Check if VC is currently empty of humans right as track begins
+            humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+            if not humans:
+                self.schedule_idle_leave("5 minutes alone in voice channel")
+
+            ch = guild.get_channel_or_thread(self.text_channel_id) if self.text_channel_id else None
+            if can_send_in(ch, need_embed=True):
+                e = brand_embed(
+                    title="🎵 NOW PLAYING",
+                    description=(
+                        f"**[{track['title']}]({track['webpage_url']})**\n"
+                        f"⏱️ `{fmt_track_time(track['duration'])}` · 🔊 `{int(self.volume * 100)}%` · "
+                        f"🎧 Requested by <@{track['requester_id']}>"
+                    ),
+                    color=BRAND_COLOR,
+                    footer="F0RB1D // MUSIC",
+                    timestamp=False,
+                )
+                if track.get("thumbnail"):
+                    e.set_thumbnail(url=track["thumbnail"])
+                try:
+                    await ch.send(embed=e)
+                except discord.HTTPException:
+                    pass
+
+_music_sessions: Dict[int, MusicSession] = {}
+
+def get_music_session(client: discord.Client, guild_id: int) -> MusicSession:
+    ms = _music_sessions.get(guild_id)
+    if ms is None:
+        ms = MusicSession(client, guild_id)
+        _music_sessions[guild_id] = ms
+    else:
+        ms.client = client
+    return ms
+
+# ============================================================
+# HARDENED ECONOMY & SMART CHATTER ENGINE
+# ============================================================
+def _get_user_econ(cfg: Dict[str, Any], uid: int) -> Dict[str, Any]:
+    users = cfg["econ"]["users"]
+    key = str(uid)
+    if key not in users:
+        users[key] = _normalize_user_econ({})
+    u = users[key]
+    _roll_user_day(u)
+    return u
+
+def _prune_guild_econ(cfg: Dict[str, Any]):
+    users = cfg["econ"]["users"]
+    if len(users) > MAX_ECON_USERS_GUILD:
+        ranked = sorted(users.items(), key=lambda kv: (kv[1]["xp"] + kv[1]["fc"]), reverse=True)[:MAX_ECON_USERS_GUILD]
+        cfg["econ"]["users"] = dict(ranked)
+
+async def _handle_level_up(
+    guild: discord.Guild,
+    member: discord.Member,
+    cfg: Dict[str, Any],
+    u: Dict[str, Any],
+    old_lvl: int,
+    new_lvl: int,
+    channel: Optional[discord.abc.Messageable],
+):
+    if new_lvl <= old_lvl:
+        return
+    bonus_fc = min(1000, 50 * new_lvl)
+    u["fc"] = min(MAX_WALLET_FC, u["fc"] + bonus_fc)
+
+    reward_role_id = cfg["econ"].get("rewards", {}).get(str(new_lvl))
+    role_note = ""
+    if reward_role_id and guild.me and guild.me.guild_permissions.manage_roles:
+        role = guild.get_role(int(reward_role_id))
+        # Runtime privilege-escalation re-check!
+        if role and not is_dangerous_role(role) and role < guild.me.top_role and role not in member.roles:
+            try:
+                await member.add_roles(role, reason=f"F0RB1D Level {new_lvl} reward")
+                role_note = f"\n🏆 Unlocked role: {role.mention}"
+            except discord.HTTPException:
+                pass
+
+    if cfg["econ"].get("announce", False) and channel and can_send_in(channel, need_embed=True):
+        e = brand_embed(
+            description=(
+                f"⚡ **{member.display_name}** reached **Level {new_lvl}**!\n"
+                f"▸ Level Bonus: **`+{bonus_fc:,} {CURRENCY_SYM}`**{role_note}"
+            ),
+            color=BRAND_COLOR,
+            footer="F0RB1D // LEVEL UP",
+            timestamp=False,
+        )
+        try:
+            await channel.send(embed=e)
+        except discord.HTTPException:
+            pass
+
+async def award_chat_activity(message: discord.Message, cfg: Dict[str, Any]):
+    """5-Layer Anti-Farm Chatter Reward Engine (XP + FORB1D Credits)."""
+    if not cfg["econ"].get("enabled", True):
+        return
+    if not isinstance(message.author, discord.Member) or message.author.bot:
+        return
+
+    gid = message.guild.id
+    cid = message.channel.id
+    uid = message.author.id
+    user_key = (gid, uid)
+    now = time.time()
+
+    # Layer 1: Anti-spam strike lockout
+    if user_key in user_strikes and now < user_strikes[user_key]["timeout_until"]:
+        return
+
+    # Layer 2: Quality gate (6+ real alnum chars, 2+ words, 3+ unique chars)
+    clean = re.sub(r"<[@#:a-zA-Z0-9_]+>", "", message.content or "").strip()
+    alnums = ALNUM_RE.findall(clean)
+    words = [w for w in clean.split() if len(ALNUM_RE.findall(w)) >= 2]
+    if len(alnums) < 6 or len(words) < 2 or len(set(ch.lower() for ch in alnums)) < 3:
+        return
+
+    # Layer 3: Anti-monologue check (cannot farm alone repeatedly in an empty channel)
+    ch_key = (gid, cid)
+    prev_uid, streak = _channel_last_author.get(ch_key, (0, 0))
+    if prev_uid == uid:
+        streak += 1
+        _lru_set(_channel_last_author, ch_key, (uid, streak), MAX_TRACKED_USERS)
+        if streak > 1:
+            return
+    else:
+        _lru_set(_channel_last_author, ch_key, (uid, 1), MAX_TRACKED_USERS)
+
+    # Layer 4: Duplicate message hash filter (last 5 normalized messages)
+    norm = re.sub(r"\s+", " ", clean.lower())
+    msg_hash = hashlib.md5(norm.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    recent_h = _chat_recent_hashes.get(user_key)
+    if recent_h is None:
+        recent_h = deque(maxlen=5)
+        _lru_set(_chat_recent_hashes, user_key, recent_h, MAX_TRACKED_USERS)
+    else:
+        _chat_recent_hashes.move_to_end(user_key)
+    if msg_hash in recent_h:
+        return
+    recent_h.append(msg_hash)
+
+    # Layer 5: 60s reward cooldown + daily soft caps inside atomic economy lock
+    if now - _chat_reward_cd.get(user_key, 0.0) < CHAT_REWARD_COOLDOWN_S:
+        return
+    _lru_set(_chat_reward_cd, user_key, now, MAX_TRACKED_USERS)
+
+    async with _get_econ_lock(gid):
+        u = _get_user_econ(cfg, uid)
+        if u["day_chat_xp"] >= DAILY_CHAT_XP_CAP and u["day_chat_fc"] >= DAILY_CHAT_FC_CAP:
+            return
+
+        gain_xp = min(random.randint(15, 25), max(0, DAILY_CHAT_XP_CAP - u["day_chat_xp"]))
+        gain_fc = min(random.randint(10, 18), max(0, DAILY_CHAT_FC_CAP - u["day_chat_fc"]))
+        if gain_xp <= 0 and gain_fc <= 0:
+            return
+
+        old_lvl = xp_to_level(u["xp"])
+        u["xp"] += gain_xp
+        u["fc"] = min(MAX_WALLET_FC, u["fc"] + gain_fc)
+        u["msgs"] += 1
+        u["day_chat_xp"] += gain_xp
+        u["day_chat_fc"] += gain_fc
+        new_lvl = xp_to_level(u["xp"])
+        _prune_guild_econ(cfg)
+        set_guild_config(gid, cfg)
+
+        await _handle_level_up(message.guild, message.author, cfg, u, old_lvl, new_lvl, message.channel)
+
+async def grant_game_reward(
+    guild: discord.Guild,
+    member: discord.Member,
+    cfg: Dict[str, Any],
+    xp_gain: int,
+    fc_gain: int,
+) -> Tuple[int, int]:
+    """Atomic, daily-capped reward helper for solo PvE games."""
+    if not cfg["econ"].get("enabled", True) or member.bot:
+        return 0, 0
+    async with _get_econ_lock(guild.id):
+        u = _get_user_econ(cfg, member.id)
+        allowed_fc = min(fc_gain, max(0, DAILY_GAME_FC_CAP - u["day_game_fc"]))
+        old_lvl = xp_to_level(u["xp"])
+        u["xp"] += max(0, xp_gain)
+        u["fc"] = min(MAX_WALLET_FC, u["fc"] + allowed_fc)
+        u["day_game_fc"] += allowed_fc
+        new_lvl = xp_to_level(u["xp"])
+        _prune_guild_econ(cfg)
+        set_guild_config(guild.id, cfg)
+        await _handle_level_up(guild, member, cfg, u, old_lvl, new_lvl, None)
+        return xp_gain, allowed_fc
+
+# ============================================================
+# INTERACTION & LOG HELPERS
 # ============================================================
 async def ensure_guild_config(
     interaction: discord.Interaction, *, ephemeral: bool = True
@@ -1185,9 +1706,6 @@ async def edit_interaction(
     else:
         await interaction.response.edit_message(embed=embed, view=view)
 
-# ============================================================
-# CHANNEL & SECURITY LOG HELPERS
-# ============================================================
 def resolve_channel(client: discord.Client, guild_id: int, channel_id: int, feature: str):
     guild = client.get_guild(guild_id)
     if guild is None:
@@ -1212,68 +1730,6 @@ async def send_mod_log(guild: discord.Guild, cfg: Dict[str, Any], embed: discord
             await ch.send(embed=embed)
         except discord.HTTPException:
             pass
-
-# ============================================================
-# XP & LEVELING ENGINE
-# ============================================================
-async def grant_xp(
-    guild: discord.Guild,
-    member: discord.Member,
-    cfg: Dict[str, Any],
-    amount: int,
-    *,
-    channel: Optional[discord.abc.Messageable] = None,
-    bypass_cooldown: bool = False,
-):
-    xp_cfg = cfg.get("xp", {})
-    if not xp_cfg.get("enabled", True) or member.bot:
-        return
-
-    now = time.time()
-    key = (guild.id, member.id)
-    if not bypass_cooldown:
-        if now - _xp_cooldowns.get(key, 0.0) < XP_COOLDOWN_S:
-            return
-        _lru_set(_xp_cooldowns, key, now, MAX_TRACKED_USERS)
-
-    users: Dict[str, int] = xp_cfg["users"]
-    uid_str = str(member.id)
-    old_xp = int(users.get(uid_str, 0))
-    new_xp = old_xp + amount
-    old_lvl = xp_to_level(old_xp)
-    new_lvl = xp_to_level(new_xp)
-    users[uid_str] = new_xp
-
-    # Cap tracked XP entries per guild to keep Upstash JSON lean
-    if len(users) > MAX_XP_USERS_GUILD:
-        top_items = sorted(users.items(), key=lambda kv: kv[1], reverse=True)[:MAX_XP_USERS_GUILD]
-        xp_cfg["users"] = dict(top_items)
-
-    set_guild_config(guild.id, cfg)
-
-    if new_lvl > old_lvl:
-        reward_role_id = xp_cfg.get("rewards", {}).get(str(new_lvl))
-        role_note = ""
-        if reward_role_id and guild.me and guild.me.guild_permissions.manage_roles:
-            role = guild.get_role(int(reward_role_id))
-            if role and role < guild.me.top_role and role not in member.roles:
-                try:
-                    await member.add_roles(role, reason=f"F0RB1D XP Level {new_lvl} reward")
-                    role_note = f"\n🏆 Unlocked role: {role.mention}"
-                except discord.HTTPException:
-                    pass
-
-        if xp_cfg.get("announce", False) and channel and can_send_in(channel, need_embed=True):
-            e = brand_embed(
-                description=f"⚡ **{member.display_name}** leveled up to **Level {new_lvl}**!{role_note}",
-                color=BRAND_COLOR,
-                footer="F0RB1D // LEVELS",
-                timestamp=False,
-            )
-            try:
-                await channel.send(embed=e)
-            except discord.HTTPException:
-                pass
 
 # ============================================================
 # GREETINGS (Fast, Non-Lagging Welcome & Leave Cards)
@@ -1383,14 +1839,14 @@ def should_ping(mode: str) -> bool:
     return False
 
 # ============================================================
-# STATELESS PERSISTENT VIEWS (Handled by on_interaction — 0 RAM leak)
+# STATELESS PERSISTENT VIEWS & DROPS
 # ============================================================
 def build_poll_embed(statement: str, agree_n: int, disagree_n: int) -> discord.Embed:
     total = agree_n + disagree_n
     pct_a = round((agree_n / total) * 100) if total else 50
     pct_d = 100 - pct_a if total else 50
     bar = progress_bar(agree_n / total if total else 0.5, 10)
-    e = brand_embed(
+    return brand_embed(
         title="⚡ HOT TAKE DEBATE",
         description=(
             f"> **{statement[:1600]}**\n\n"
@@ -1400,7 +1856,6 @@ def build_poll_embed(statement: str, agree_n: int, disagree_n: int) -> discord.E
         color=BRAND_COLOR,
         footer="F0RB1D // DEBATE REVIVE",
     )
-    return e
 
 def make_poll_view(poll_id: str) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
@@ -1415,7 +1870,7 @@ def build_giveaway_embed(gw: Dict[str, Any]) -> discord.Embed:
     if gw.get("ended"):
         win_ids = gw.get("winner_ids", [])
         win_txt = ", ".join(f"<@{u}>" for u in win_ids) if win_ids else "*No valid entries*"
-        e = brand_embed(
+        return brand_embed(
             title=f"🎉 GIVEAWAY ENDED · {gw['prize']}",
             description=(
                 f"🏆 **Winner(s):** {win_txt}\n"
@@ -1425,19 +1880,17 @@ def build_giveaway_embed(gw: Dict[str, Any]) -> discord.Embed:
             color=SUCCESS_COLOR if win_ids else LEAVE_COLOR,
             footer="F0RB1D // GIVEAWAYS",
         )
-    else:
-        e = brand_embed(
-            title=f"🎁 GIVEAWAY · {gw['prize']}",
-            description=(
-                f"Tap **Enter Giveaway** below to join! 🔥\n\n"
-                f"⏰ **Ends:** <t:{ends_ts}:R> (<t:{ends_ts}:t>)\n"
-                f"🏆 **Winners:** `{winners_n}` · 🎟️ **Entries:** `{entries}`\n"
-                f"👑 **Hosted by:** <@{gw['host_id']}>"
-            ),
-            color=BRAND_COLOR,
-            footer="F0RB1D // GIVEAWAYS",
-        )
-    return e
+    return brand_embed(
+        title=f"🎁 GIVEAWAY · {gw['prize']}",
+        description=(
+            f"Tap **Enter Giveaway** below to join! 🔥\n\n"
+            f"⏰ **Ends:** <t:{ends_ts}:R> (<t:{ends_ts}:t>)\n"
+            f"🏆 **Winners:** `{winners_n}` · 🎟️ **Entries:** `{entries}`\n"
+            f"👑 **Hosted by:** <@{gw['host_id']}>"
+        ),
+        color=BRAND_COLOR,
+        footer="F0RB1D // GIVEAWAYS",
+    )
 
 def make_giveaway_view(gw_id: str, ended: bool = False) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
@@ -1457,14 +1910,11 @@ def make_ticket_close_view() -> discord.ui.View:
     v.add_item(discord.ui.Button(label="Close & AI Summary", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="f0rb1d:ticket:close"))
     return v
 
-# ============================================================
-# SCHEDULED + INSTANT DROP HANDLERS
-# ============================================================
 async def fire_chat_drop(client: discord.Client, guild_id: int, cid: int, cfg: Dict[str, Any]):
     ch = resolve_channel(client, guild_id, cid, "chat")
     if not can_send_in(ch, need_embed=True):
         return
-    poll_mode = bool(cfg.get("poll_mode", False))
+    poll_mode = bool(cfg.get("poll_mode", True))
     prompt = (
         "Output ONLY one spicy, debate-worthy opinion statement (max 16 words, 1 emoji) that people can strongly agree or disagree with. No intro."
         if poll_mode
@@ -1489,18 +1939,10 @@ async def fire_chat_drop(client: discord.Client, guild_id: int, cid: int, cfg: D
         e = build_poll_embed(msg, 0, 0)
         view = make_poll_view(poll_id)
     else:
-        e = brand_embed(
-            title="⚡ CHAT REVIVE",
-            description=f"> **{msg[:1800]}**",
-            color=BRAND_COLOR,
-            footer="F0RB1D // AUTO-REVIVE",
-        )
+        e = brand_embed(title="⚡ CHAT REVIVE", description=f"> **{msg[:1800]}**", color=BRAND_COLOR, footer="F0RB1D // AUTO-REVIVE")
 
     try:
-        can_ping = (
-            should_ping(cfg.get("ping_mode", "never"))
-            and ch.permissions_for(ch.guild.me).mention_everyone
-        )
+        can_ping = should_ping(cfg.get("ping_mode", "never")) and ch.permissions_for(ch.guild.me).mention_everyone
         kwargs: Dict[str, Any] = {"embed": e}
         if view is not None:
             kwargs["view"] = view
@@ -1521,11 +1963,7 @@ async def fire_meme_drop(client: discord.Client, guild_id: int, cid: int, cfg: D
         return
     url, title, sub, post_link = res
     recent.append(url)
-    e = brand_embed(
-        title=f"🎭 {title}",
-        color=CARD_COLOR,
-        footer=f"r/{sub} · F0RB1D // MEMES",
-    )
+    e = brand_embed(title=f"🎭 {title}", color=CARD_COLOR, footer=f"r/{sub} · F0RB1D // MEMES")
     e.set_image(url=url)
     try:
         await ch.send(embed=e, view=MediaLinkView(post_link or url, label="Open Source", emoji="🔗"))
@@ -1636,7 +2074,6 @@ async def finalize_giveaway(client: discord.Client, guild_id: int, gw_id: str, *
     gw = cfg.get("giveaways", {}).get(gw_id)
     if not gw or (gw.get("ended") and not reroll):
         return
-
     guild = client.get_guild(guild_id)
     if not guild:
         return
@@ -1644,7 +2081,6 @@ async def finalize_giveaway(client: discord.Client, guild_id: int, gw_id: str, *
     entries = list(dict.fromkeys(gw.get("entries", [])))
     k = min(int(gw.get("winners", 1)), len(entries))
     winners = random.sample(entries, k) if k > 0 else []
-
     gw["ended"] = True
     gw["winner_ids"] = winners
     set_guild_config(guild_id, cfg)
@@ -1655,7 +2091,6 @@ async def finalize_giveaway(client: discord.Client, guild_id: int, gw_id: str, *
             await msg.edit(embed=build_giveaway_embed(gw), view=make_giveaway_view(gw_id, ended=True))
         except discord.HTTPException:
             pass
-
         if winners:
             mentions = " ".join(f"<@{u}>" for u in winners)
             tag = "🔄 **REROLLED WINNER**" if reroll else "🎉 **GIVEAWAY WINNERS**"
@@ -1666,11 +2101,7 @@ async def finalize_giveaway(client: discord.Client, guild_id: int, gw_id: str, *
                 footer="F0RB1D // GIVEAWAYS",
             )
             try:
-                await ch.send(
-                    content=mentions,
-                    embed=e,
-                    allowed_mentions=discord.AllowedMentions(users=True),
-                )
+                await ch.send(content=mentions, embed=e, allowed_mentions=discord.AllowedMentions(users=True))
             except discord.HTTPException:
                 pass
         else:
@@ -1680,7 +2111,7 @@ async def finalize_giveaway(client: discord.Client, guild_id: int, gw_id: str, *
                 pass
 
 # ============================================================
-# PRIVATE ADMIN-ONLY TABBED /help CONTROL HUB
+# ROLE-AWARE /help (MEMBERS) + PRIVATE /admin HUB (ADMINS)
 # ============================================================
 def default_feature_config(key: str) -> Dict[str, Any]:
     return {
@@ -1699,7 +2130,150 @@ def feature_is_on(cfg: Dict[str, Any], channel_id: int, key: str) -> bool:
         return channel_id in cfg["ai_channels"]
     return channel_id in cfg.get(key, {})
 
-def build_help_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -> discord.Embed:
+def build_member_help_embed(tab: str = "ai") -> discord.Embed:
+    if tab == "econ":
+        return brand_embed(
+            title=f"⚡ F0RB1D // XP & {CURRENCY_NAME.upper()}",
+            description="Chat naturally (no spam!), hold streaks, and spend **`⚡ FC`** on titles or server roles.",
+            color=BRAND_COLOR,
+            footer="F0RB1D // MEMBER GUIDE",
+            timestamp=False,
+        ).add_field(
+            name="Commands",
+            value=(
+                "▸ `/profile` · Your level, XP bar, `⚡ FC` wallet & title\n"
+                "▸ `/daily` · Daily reward + 7-day streak bonus\n"
+                "▸ `/vault shop` · Browse F0RB1D titles & server roles\n"
+                "▸ `/vault buy` / `equip` / `inventory` / `pay`\n"
+                "▸ `/leaderboard` · Live Top Levels, Richest & Top Chatters"
+            ),
+            inline=False,
+        )
+    if tab == "fun":
+        return brand_embed(
+            title="🎮 F0RB1D // ARCADE & VC MUSIC",
+            description="Play mini-games, duel friends for `⚡ FC`, or vibe in voice channels.",
+            color=INFO_COLOR,
+            footer="F0RB1D // MEMBER GUIDE",
+            timestamp=False,
+        ).add_field(
+            name="Mini-Games",
+            value=(
+                "▸ `/game trivia` · AI trivia (`+40 XP` + `+30 FC`)\n"
+                "▸ `/game rps` · Rock-Paper-Scissors vs F0RB1D\n"
+                "▸ `/game tictactoe` · 3×3 match vs a friend\n"
+                "▸ `/game duel` · Escrow PvP `⚡ FC` wager duel\n"
+                "▸ `/game 8ball` · Sharp oracle answers"
+            ),
+            inline=False,
+        ).add_field(
+            name="Voice Music (5-Min Auto-Leave)",
+            value=(
+                "▸ `/music play` · Stream YouTube / SoundCloud in VC\n"
+                "▸ `/music skip` · `pause` · `resume` · `queue`\n"
+                "▸ `/music nowplaying` · `volume` · `stop` · `leave`"
+            ),
+            inline=False,
+        )
+    if tab == "info":
+        return brand_embed(
+            title="🧭 F0RB1D // UTILITIES",
+            description="Fast everyday tools styled cleanly for phone and PC.",
+            color=CARD_COLOR,
+            footer="F0RB1D // MEMBER GUIDE",
+            timestamp=False,
+        ).add_field(
+            name="Commands",
+            value=(
+                "▸ `/info user` · Member profile & join card\n"
+                "▸ `/info server` · Server stats overview\n"
+                "▸ `/info avatar` · Full-HD avatar downloader\n"
+                "▸ `/info snipe` · Reveal last deleted message\n"
+                "▸ `/status` · Live uptime, latency & module health"
+            ),
+            inline=False,
+        )
+    # Default: AI & Chat
+    return brand_embed(
+        title="🤖 F0RB1D // AI & CHAT",
+        description="Built strictly by **FORB1D** — chat naturally, recap busy channels, or generate art.",
+        color=BRAND_COLOR,
+        footer="F0RB1D // MEMBER GUIDE",
+        timestamp=False,
+    ).add_field(
+        name="How to Use AI",
+        value=(
+            "▸ **@Mention F0RB1D** anywhere (or chat in AI channels)\n"
+            "▸ `/ask` · Ask F0RB1D AI a direct question anywhere\n"
+            "▸ `/tldr` · Instant AI recap of the last 40 messages\n"
+            "▸ **Long-press / Right-click any message** → `Summarize` or `Translate`\n"
+            "▸ Say **\"draw ...\"** when chatting to create AI art 🎨"
+        ),
+        inline=False,
+    )
+
+class MemberHelpView(discord.ui.View):
+    def __init__(self, *, is_admin: bool, tab: str = "ai", interaction: Optional[discord.Interaction] = None):
+        super().__init__(timeout=240)
+        self.is_admin = is_admin
+        self.origin_interaction = interaction
+
+        nav = discord.ui.Select(
+            placeholder="Browse F0RB1D Guide...",
+            options=[
+                discord.SelectOption(label="AI & Chat Superpowers", value="ai", emoji="🤖", default=(tab == "ai")),
+                discord.SelectOption(label="XP, Daily & FORB1D Vault", value="econ", emoji="⚡", default=(tab == "econ")),
+                discord.SelectOption(label="Arcade Games & VC Music", value="fun", emoji="🎮", default=(tab == "fun")),
+                discord.SelectOption(label="Server & Info Utilities", value="info", emoji="🧭", default=(tab == "info")),
+            ],
+            row=0,
+        )
+        nav.callback = self._on_tab
+        self.add_item(nav)
+
+        if is_admin:
+            admin_btn = discord.ui.Button(
+                label="Open Private Admin Hub",
+                emoji="🎛️",
+                style=discord.ButtonStyle.danger,
+                row=1,
+            )
+            admin_btn.callback = self._open_admin
+            self.add_item(admin_btn)
+
+    async def on_timeout(self):
+        for item in self.children:
+            if hasattr(item, "disabled"):
+                item.disabled = True
+        if self.origin_interaction:
+            try:
+                await self.origin_interaction.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def _on_tab(self, interaction: discord.Interaction):
+        new_tab = interaction.data["values"][0]
+        await edit_interaction(
+            interaction,
+            embed=build_member_help_embed(new_tab),
+            view=MemberHelpView(is_admin=self.is_admin, tab=new_tab, interaction=interaction),
+        )
+
+    async def _open_admin(self, interaction: discord.Interaction):
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await reply_interaction(interaction, embed=err_embed("Administrator permission required."), ephemeral=True)
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        await edit_interaction(
+            interaction,
+            embed=build_admin_embed(cfg, interaction.channel_id, "drops"),
+            view=AdminHubView(cfg, interaction.channel_id, tab="drops", interaction=interaction),
+        )
+
+def build_admin_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -> discord.Embed:
     active = [
         f"{FEATURE_ICONS[k]} `{FEATURE_LABELS[k]}`"
         for k in FEATURE_LABELS
@@ -1709,27 +2283,23 @@ def build_help_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -
     vibe_label = AI_VIBES.get(cfg.get("vibe", "hype"), AI_VIBES["hype"])[0]
     guard_on = cfg["guard"]["enabled"]
     nuke_on = cfg["antinuke"]["enabled"]
-    xp_on = cfg["xp"]["enabled"]
+    econ_on = cfg["econ"]["enabled"]
 
     if tab == "ai":
+        brain_state = f"`{len(cfg['brain'])} chars loaded`" if cfg.get("brain") else "*Empty — use `/ai brain-set`*"
         e = brand_embed(
-            title="🤖 F0RB1D // AI & BRAIN",
-            description="🔒 **Private Admin Panel** · Next-gen AI tools & server knowledge.",
+            title="🤖 ADMIN // AI & BRAIN",
+            description="🔒 **Private Admin Hub** · Configure AI channels, vibes & Server Brain.",
             color=BRAND_COLOR,
-            footer="F0RB1D // ONLY VISIBLE TO YOU",
+            footer="F0RB1D // ADMIN ONLY",
         )
-        brain_state = f"`{len(cfg['brain'])} chars loaded`" if cfg.get("brain") else "*Empty — teach me your server!*"
-        e.add_field(name="Status", value=f"{ai_badge} · `{vibe_label}` · `{cfg['cooldown']}s`", inline=False)
+        e.add_field(name="Core", value=f"{ai_badge} · `{vibe_label}` · `{cfg['cooldown']}s`", inline=False)
         e.add_field(name="🧠 Server Brain", value=brain_state, inline=False)
         e.add_field(
-            name="Commands & Apps",
+            name="Admin Commands",
             value=(
-                "▸ `/ai channel` · Toggle auto-reply here\n"
-                "▸ `/ai server` · Master AI switch\n"
-                "▸ `/ai vibe` · Switch personality style\n"
-                "▸ `/ai brain-set` / `brain-view` / `brain-clear`\n"
-                "▸ `/tldr` · Instant AI recap of recent chat\n"
-                "▸ **Long-press / Right-click any message** → `Summarize` or `Translate`"
+                "▸ `/ai channel` · `/ai server` · `/ai vibe` · `/ai cooldown`\n"
+                "▸ `/ai brain-set` · `/ai brain-view` · `/ai brain-clear`"
             ),
             inline=False,
         )
@@ -1737,51 +2307,45 @@ def build_help_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -
 
     if tab == "security":
         e = brand_embed(
-            title="🛡️ F0RB1D // SECURITY & MOD",
-            description="🔒 **Private Admin Panel** · Anti-Nuke, Auto-Guard & Moderation.",
+            title="🛡️ ADMIN // SECURITY & MOD",
+            description="🔒 **Private Admin Hub** · Anti-Nuke, Auto-Guard & Moderation.",
             color=SHIELD_COLOR,
-            footer="F0RB1D // ONLY VISIBLE TO YOU",
+            footer="F0RB1D // ADMIN ONLY",
         )
         e.add_field(name="🛡️ Anti-Nuke", value="🟢 `ARMED`" if nuke_on else "⚫ `OFF`", inline=True)
         e.add_field(name="🧱 Auto-Guard", value="🟢 `ARMED`" if guard_on else "⚫ `OFF`", inline=True)
         e.add_field(
-            name="Security Commands",
+            name="Admin Commands",
             value=(
-                "▸ `/antinuke setup` · Guard against mass delete/ban nukes\n"
-                "▸ `/antinuke whitelist` · Trust specific admins/bots\n"
-                "▸ `/guard setup` · Block scams, invites & mass mentions\n"
-                "▸ `/mod timeout` / `untimeout` / `kick` / `ban`\n"
-                "▸ `/mod purge` / `lock` / `unlock`"
+                "▸ `/security antinuke` · `/security whitelist` · `/security guard`\n"
+                "▸ `/mod timeout` · `untimeout` · `kick` · `ban` · `purge` · `lock` · `unlock`"
             ),
             inline=False,
         )
         return e
 
-    if tab == "community":
+    if tab == "server":
         e = brand_embed(
-            title="🎮 F0RB1D // COMMUNITY & FUN",
-            description="🔒 **Private Admin Panel** · Roles, Tickets, Giveaways, XP & Games.",
+            title="🏗️ ADMIN // SERVER & SHOP",
+            description="🔒 **Private Admin Hub** · Self-Roles, Tickets, Giveaways & Role Shop.",
             color=INFO_COLOR,
-            footer="F0RB1D // ONLY VISIBLE TO YOU",
+            footer="F0RB1D // ADMIN ONLY",
         )
-        e.add_field(name="⭐ XP System", value="🟢 `ON`" if xp_on else "⚫ `OFF`", inline=True)
-        e.add_field(name="🎁 Active Giveaways", value=f"`{sum(1 for g in cfg['giveaways'].values() if not g.get('ended'))}`", inline=True)
+        e.add_field(name="⭐ Economy & XP", value="🟢 `ON`" if econ_on else "⚫ `OFF`", inline=True)
+        e.add_field(name="🛒 Shop Roles", value=f"`{len(cfg['econ']['shop_roles'])}`", inline=True)
         e.add_field(
-            name="Systems & Engagement",
+            name="Admin Commands",
             value=(
-                "▸ `/roles panel` · Persistent self-role button panel\n"
-                "▸ `/tickets setup` & `/tickets panel` · Thread tickets + AI summary\n"
-                "▸ `/giveaway start` / `end` / `reroll` · Button giveaways\n"
-                "▸ `/announce` · Sleek popup modal broadcaster\n"
-                "▸ `/xp toggle` / `reward` · `/rank` · `/leaderboard`\n"
-                "▸ `/game trivia` / `tictactoe` / `rps` / `8ball`\n"
-                "▸ `/info user` / `server` / `avatar` / `snipe`"
+                "▸ `/server roles-panel` · `/server announce` · `/server say`\n"
+                "▸ `/server tickets-setup` · `/server tickets-panel`\n"
+                "▸ `/server giveaway-start` · `giveaway-end` · `giveaway-reroll`\n"
+                "▸ `/server shop-add` · `shop-remove` · `xp-config` · `xp-reward` · `xp-reset`\n"
+                "▸ `/drops welcome` · `leave` · `revive` · `meme` · `icons` · `male-pfp` · `female-pfp` · `banner` · `stop`"
             ),
             inline=False,
         )
         return e
 
-    # Default tab: drops (3x3 quick-toggle dashboard)
     e = brand_embed(
         title="🎛️ F0RB1D // ADMIN HUB",
         description=(
@@ -1789,7 +2353,7 @@ def build_help_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -
             f"Tap to toggle · 🟩 **ON** (drops immediately) · ⬛ **OFF**"
         ),
         color=BRAND_COLOR,
-        footer="F0RB1D // ONLY VISIBLE TO YOU",
+        footer="F0RB1D // ADMIN ONLY",
     )
     e.add_field(
         name="⚡ Active in Channel",
@@ -1801,8 +2365,7 @@ def build_help_embed(cfg: Dict[str, Any], channel_id: int, tab: str = "drops") -
     e.add_field(name="🎭 Vibe", value=f"`{vibe_label}`", inline=True)
     return e
 
-class HelpView(discord.ui.View):
-    """Tabbed Private Admin Hub with symmetrical 3x3 mobile-first toggles."""
+class AdminHubView(discord.ui.View):
     LAYOUT = [
         ["welcome", "leave", "chat"],
         ["meme", "icons", "male_pfp"],
@@ -1819,15 +2382,14 @@ class HelpView(discord.ui.View):
     ):
         super().__init__(timeout=300)
         self.origin_interaction = interaction
-        self.tab = tab
 
         nav = discord.ui.Select(
             placeholder="Switch Admin Hub section...",
             options=[
-                discord.SelectOption(label="Auto-Drops & Channel Toggles", value="drops", emoji="🎛️", default=(tab == "drops")),
+                discord.SelectOption(label="Channel Auto-Drops (3×3 Toggles)", value="drops", emoji="🎛️", default=(tab == "drops")),
                 discord.SelectOption(label="AI, Vibes & Server Brain", value="ai", emoji="🤖", default=(tab == "ai")),
                 discord.SelectOption(label="Anti-Nuke, Auto-Guard & Mod", value="security", emoji="🛡️", default=(tab == "security")),
-                discord.SelectOption(label="Roles, Tickets, XP & Games", value="community", emoji="🎮", default=(tab == "community")),
+                discord.SelectOption(label="Roles, Tickets, Shop & Giveaways", value="server", emoji="🏗️", default=(tab == "server")),
             ],
             row=0,
         )
@@ -1858,9 +2420,7 @@ class HelpView(discord.ui.View):
                 pass
 
     async def _on_tab(self, interaction: discord.Interaction):
-        if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            return
-        if not interaction.user.guild_permissions.administrator:
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             await reply_interaction(interaction, embed=err_embed("Admin permission required."), ephemeral=True)
             return
         cfg = await ensure_guild_config(interaction)
@@ -1870,8 +2430,8 @@ class HelpView(discord.ui.View):
         new_tab = interaction.data["values"][0]
         await edit_interaction(
             interaction,
-            embed=build_help_embed(cfg, interaction.channel_id, new_tab),
-            view=HelpView(cfg, interaction.channel_id, tab=new_tab, interaction=interaction),
+            embed=build_admin_embed(cfg, interaction.channel_id, new_tab),
+            view=AdminHubView(cfg, interaction.channel_id, tab=new_tab, interaction=interaction),
         )
 
     def _make_cb(self, key: str):
@@ -1882,7 +2442,6 @@ class HelpView(discord.ui.View):
             if not interaction.user.guild_permissions.administrator:
                 await reply_interaction(interaction, embed=err_embed("Admin permission required."), ephemeral=True)
                 return
-
             cfg = await ensure_guild_config(interaction)
             if cfg is None:
                 await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
@@ -1908,13 +2467,76 @@ class HelpView(discord.ui.View):
             set_guild_config(gid, cfg)
             await edit_interaction(
                 interaction,
-                embed=build_help_embed(cfg, cid, "drops"),
-                view=HelpView(cfg, cid, tab="drops", interaction=interaction),
+                embed=build_admin_embed(cfg, cid, "drops"),
+                view=AdminHubView(cfg, cid, tab="drops", interaction=interaction),
             )
         return cb
 
 # ============================================================
-# /stop CONTROL MENU
+# 3-TAB LIVE LEADERBOARD VIEW
+# ============================================================
+def build_leaderboard_embed(guild: discord.Guild, cfg: Dict[str, Any], mode: str = "xp") -> discord.Embed:
+    users: Dict[str, Dict[str, Any]] = cfg["econ"]["users"]
+    key_map = {
+        "xp":   ("⭐ TOP LEVELS",  lambda u: u["xp"],   lambda u: f"**Lv.{xp_to_level(u['xp'])}** (`{u['xp']:,} XP`)"),
+        "fc":   ("⚡ RICHEST (FC)", lambda u: u["fc"],   lambda u: f"**`{u['fc']:,}` {CURRENCY_SYM}**"),
+        "msgs": ("💬 TOP CHATTERS", lambda u: u["msgs"], lambda u: f"**`{u['msgs']:,}` valid chats**"),
+    }
+    title_lbl, sort_fn, fmt_fn = key_map.get(mode, key_map["xp"])
+    ranked = sorted(users.items(), key=lambda kv: sort_fn(kv[1]), reverse=True)
+    ranked = [(uid, u) for uid, u in ranked if sort_fn(u) > 0][:10]
+
+    if not ranked:
+        desc = "*No activity recorded yet — chat naturally, run `/daily`, or win `/game` matches!*"
+    else:
+        medals = ("🥇", "🥈", "🥉")
+        lines = []
+        for idx, (uid_str, u) in enumerate(ranked):
+            badge = medals[idx] if idx < 3 else f"`#{idx + 1}`"
+            t_key = u.get("title")
+            t_tag = f" · *{BUILT_IN_TITLES[t_key][0]}*" if t_key in BUILT_IN_TITLES else ""
+            lines.append(f"{badge} <@{uid_str}>{t_tag} — {fmt_fn(u)}")
+        desc = "\n".join(lines)
+
+    return brand_embed(
+        title=f"🏆 {guild.name} // {title_lbl}",
+        description=desc,
+        color=BRAND_COLOR,
+        footer="F0RB1D // LIVE RANKINGS",
+    )
+
+class LeaderboardView(discord.ui.View):
+    def __init__(self, guild: discord.Guild, mode: str = "xp"):
+        super().__init__(timeout=180)
+        self.guild = guild
+        for m_key, label, emoji in (
+            ("xp", "Levels", "⭐"),
+            ("fc", "Richest", "⚡"),
+            ("msgs", "Chatters", "💬"),
+        ):
+            btn = discord.ui.Button(
+                label=label,
+                emoji=emoji,
+                style=discord.ButtonStyle.primary if mode == m_key else discord.ButtonStyle.secondary,
+            )
+            btn.callback = self._make_cb(m_key)
+            self.add_item(btn)
+
+    def _make_cb(self, m_key: str):
+        async def cb(interaction: discord.Interaction):
+            cfg = await ensure_guild_config(interaction)
+            if cfg is None:
+                await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+                return
+            await edit_interaction(
+                interaction,
+                embed=build_leaderboard_embed(self.guild, cfg, m_key),
+                view=LeaderboardView(self.guild, m_key),
+            )
+        return cb
+
+# ============================================================
+# /drops stop CONTROL MENU + ANNOUNCEMENT MODAL
 # ============================================================
 class StopView(discord.ui.View):
     def __init__(self, cfg: Dict[str, Any], channel_id: int, interaction: Optional[discord.Interaction] = None):
@@ -1936,7 +2558,7 @@ class StopView(discord.ui.View):
 
     async def on_timeout(self):
         self.select.disabled = True
-        self.select.placeholder = "Menu expired — run /stop again"
+        self.select.placeholder = "Menu expired — run /drops stop again"
         if self.origin_interaction:
             try:
                 await self.origin_interaction.edit_original_response(view=self)
@@ -1983,9 +2605,6 @@ class StopView(discord.ui.View):
             msg = info_embed("No active modules to stop.")
         await edit_interaction(interaction, embed=msg, view=None)
 
-# ============================================================
-# MODAL ANNOUNCEMENT COMPOSER (/announce)
-# ============================================================
 class AnnounceModal(discord.ui.Modal, title="F0RB1D // Announcement Composer"):
     heading = discord.ui.TextInput(label="Title", placeholder="Server Update // Big News", max_length=120)
     body = discord.ui.TextInput(
@@ -2039,7 +2658,7 @@ class AnnounceModal(discord.ui.Modal, title="F0RB1D // Announcement Composer"):
             await reply_interaction(interaction, embed=err_embed(f"Failed to publish (`HTTP {ex.status}`)."))
 
 # ============================================================
-# INTERACTIVE MINI-GAMES (Tic-Tac-Toe, RPS, AI Trivia)
+# INTERACTIVE ARCADE GAMES + ATOMIC ESCROW PVP DUELS
 # ============================================================
 class TicTacToeView(discord.ui.View):
     WIN_LINES = (
@@ -2048,13 +2667,17 @@ class TicTacToeView(discord.ui.View):
         (0, 4, 8), (2, 4, 6),
     )
 
-    def __init__(self, p1: discord.Member, p2: discord.Member):
+    def __init__(self, guild: discord.Guild, p1: discord.Member, p2: discord.Member, *, wager: int = 0):
         super().__init__(timeout=180)
+        self.guild = guild
         self.p1 = p1
         self.p2 = p2
         self.turn = p1
+        self.wager = wager
         self.board = [0] * 9
         self.finished = False
+        self._move_lock = asyncio.Lock()
+        self.message: Optional[discord.Message] = None
         self._build_buttons()
 
     def _build_buttons(self):
@@ -2074,45 +2697,159 @@ class TicTacToeView(discord.ui.View):
         for a, b, c in self.WIN_LINES:
             if self.board[a] and self.board[a] == self.board[b] == self.board[c]:
                 return self.board[a]
-        if all(self.board):
-            return -1  # Draw
-        return 0
+        return -1 if all(self.board) else 0
 
     def status_embed(self, note: Optional[str] = None) -> discord.Embed:
         mark = "❌" if self.turn.id == self.p1.id else "⭕"
-        desc = note or f"❌ {self.p1.mention} vs ⭕ {self.p2.mention}\n▸ Turn: {mark} **{self.turn.display_name}**"
-        return brand_embed(title="🎮 TIC-TAC-TOE", description=desc, color=BRAND_COLOR, footer="F0RB1D // ARCADE", timestamp=False)
+        pot_line = f"💰 **Escrow Pot:** `{self.wager * 2:,} {CURRENCY_SYM}`\n" if self.wager else ""
+        desc = note or f"{pot_line}❌ {self.p1.mention} vs ⭕ {self.p2.mention}\n▸ Turn: {mark} **{self.turn.display_name}**"
+        return brand_embed(
+            title="⚔️ DUEL · TIC-TAC-TOE" if self.wager else "🎮 TIC-TAC-TOE",
+            description=desc,
+            color=BRAND_COLOR,
+            footer="F0RB1D // ARCADE",
+            timestamp=False,
+        )
+
+    async def _release_duel(self, refund: bool = False):
+        if not self.wager:
+            return
+        active = _active_duels.get(self.guild.id)
+        if active:
+            active.discard(self.p1.id)
+            active.discard(self.p2.id)
+        if refund:
+            cfg = get_loaded_config(self.guild.id)
+            if cfg:
+                async with _get_econ_lock(self.guild.id):
+                    for player in (self.p1, self.p2):
+                        u = _get_user_econ(cfg, player.id)
+                        u["fc"] = min(MAX_WALLET_FC, u["fc"] + self.wager)
+                    set_guild_config(self.guild.id, cfg)
+
+    async def on_timeout(self):
+        async with self._move_lock:
+            if self.finished:
+                return
+            self.finished = True
+            self._build_buttons()
+            await self._release_duel(refund=True)
+            if self.message:
+                note = "⏳ **Match timed out.** Escrowed wagers refunded cleanly." if self.wager else "⏳ **Match timed out.**"
+                try:
+                    await self.message.edit(embed=self.status_embed(note), view=self)
+                except discord.HTTPException:
+                    pass
 
     def _make_move(self, idx: int):
         async def cb(interaction: discord.Interaction):
-            if self.finished:
-                return
-            if interaction.user.id != self.turn.id:
-                await reply_interaction(interaction, embed=err_embed(f"Wait your turn — it's **{self.turn.display_name}**'s move."), ephemeral=True)
-                return
-            self.board[idx] = 1 if self.turn.id == self.p1.id else 2
-            res = self._check_winner()
-            if res in (1, 2):
-                self.finished = True
-                winner = self.p1 if res == 1 else self.p2
-                self._build_buttons()
-                cfg = get_loaded_config(interaction.guild_id)
-                if cfg:
-                    await grant_xp(interaction.guild, winner, cfg, 45, bypass_cooldown=True)
-                await edit_interaction(
-                    interaction,
-                    embed=self.status_embed(f"🏆 **{winner.display_name}** wins and earns **`+45 XP`**! 🔥"),
-                    view=self,
-                )
-            elif res == -1:
-                self.finished = True
-                self._build_buttons()
-                await edit_interaction(interaction, embed=self.status_embed("🤝 **Draw!** Clean match."), view=self)
-            else:
-                self.turn = self.p2 if self.turn.id == self.p1.id else self.p1
-                self._build_buttons()
-                await edit_interaction(interaction, embed=self.status_embed(), view=self)
+            async with self._move_lock:
+                if self.finished or self.board[idx] != 0:
+                    return
+                if interaction.user.id != self.turn.id:
+                    await reply_interaction(interaction, embed=err_embed(f"Wait your turn — it's **{self.turn.display_name}**'s move."), ephemeral=True)
+                    return
+
+                self.board[idx] = 1 if self.turn.id == self.p1.id else 2
+                res = self._check_winner()
+
+                if res in (1, 2):
+                    self.finished = True
+                    winner = self.p1 if res == 1 else self.p2
+                    self._build_buttons()
+                    cfg = get_loaded_config(self.guild.id)
+                    reward_txt = ""
+                    if self.wager and cfg:
+                        async with _get_econ_lock(self.guild.id):
+                            u = _get_user_econ(cfg, winner.id)
+                            u["fc"] = min(MAX_WALLET_FC, u["fc"] + self.wager * 2)
+                            u["xp"] += 45
+                            set_guild_config(self.guild.id, cfg)
+                        await self._release_duel(refund=False)
+                        reward_txt = f" and claims **`{self.wager * 2:,} {CURRENCY_SYM}`** + `+45 XP`"
+                    elif cfg:
+                        xp_g, fc_g = await grant_game_reward(self.guild, winner, cfg, 40, 25)
+                        reward_txt = f" (`+{xp_g} XP`" + (f" · `+{fc_g} {CURRENCY_SYM}`)" if fc_g else ")")
+                    await edit_interaction(
+                        interaction,
+                        embed=self.status_embed(f"🏆 **{winner.display_name}** wins{reward_txt}! 🔥"),
+                        view=self,
+                    )
+                elif res == -1:
+                    self.finished = True
+                    self._build_buttons()
+                    await self._release_duel(refund=True)
+                    note = "🤝 **Draw!** Both wagers refunded cleanly." if self.wager else "🤝 **Draw!** Clean match."
+                    await edit_interaction(interaction, embed=self.status_embed(note), view=self)
+                else:
+                    self.turn = self.p2 if self.turn.id == self.p1.id else self.p1
+                    self._build_buttons()
+                    await edit_interaction(interaction, embed=self.status_embed(), view=self)
         return cb
+
+class DuelAcceptView(discord.ui.View):
+    """Escrow Challenge Screen — funds only move when opponent accepts inside atomic lock."""
+    def __init__(self, guild: discord.Guild, challenger: discord.Member, opponent: discord.Member, wager: int):
+        super().__init__(timeout=60)
+        self.guild = guild
+        self.challenger = challenger
+        self.opponent = opponent
+        self.wager = wager
+        self.resolved = False
+        self._lock = asyncio.Lock()
+
+    @discord.ui.button(label="Accept Duel", emoji="⚔️", style=discord.ButtonStyle.success)
+    async def accept_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        async with self._lock:
+            if self.resolved:
+                return
+            if interaction.user.id != self.opponent.id:
+                await reply_interaction(interaction, embed=err_embed(f"Only {self.opponent.mention} can accept this duel."), ephemeral=True)
+                return
+
+            cfg = await ensure_guild_config(interaction)
+            if cfg is None:
+                await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+                return
+
+            async with _get_econ_lock(self.guild.id):
+                active = _active_duels.setdefault(self.guild.id, set())
+                if self.challenger.id in active or self.opponent.id in active:
+                    await reply_interaction(interaction, embed=err_embed("One of the players is already in an active duel."), ephemeral=True)
+                    return
+                u1 = _get_user_econ(cfg, self.challenger.id)
+                u2 = _get_user_econ(cfg, self.opponent.id)
+                if u1["fc"] < self.wager:
+                    await reply_interaction(interaction, embed=err_embed(f"{self.challenger.display_name} no longer has `{self.wager:,} {CURRENCY_SYM}`."), ephemeral=True)
+                    return
+                if u2["fc"] < self.wager:
+                    await reply_interaction(interaction, embed=err_embed(f"You need at least `{self.wager:,} {CURRENCY_SYM}` to accept."), ephemeral=True)
+                    return
+
+                u1["fc"] -= self.wager
+                u2["fc"] -= self.wager
+                active.add(self.challenger.id)
+                active.add(self.opponent.id)
+                set_guild_config(self.guild.id, cfg)
+
+            self.resolved = True
+            ttt = TicTacToeView(self.guild, self.challenger, self.opponent, wager=self.wager)
+            await edit_interaction(interaction, embed=ttt.status_embed(), view=ttt)
+            try:
+                ttt.message = await interaction.original_response()
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Decline", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def decline_btn(self, interaction: discord.Interaction, _: discord.ui.Button):
+        async with self._lock:
+            if self.resolved:
+                return
+            if interaction.user.id not in (self.challenger.id, self.opponent.id):
+                await reply_interaction(interaction, embed=err_embed("Not your duel."), ephemeral=True)
+                return
+            self.resolved = True
+            await edit_interaction(interaction, embed=info_embed("Duel challenge cancelled."), view=None)
 
 class RPSView(discord.ui.View):
     BEATS = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
@@ -2121,6 +2858,8 @@ class RPSView(discord.ui.View):
     def __init__(self, player: discord.Member):
         super().__init__(timeout=60)
         self.player = player
+        self.done = False
+        self._lock = asyncio.Lock()
         for choice in ("rock", "paper", "scissors"):
             btn = discord.ui.Button(label=choice.title(), emoji=self.ICONS[choice], style=discord.ButtonStyle.secondary)
             btn.callback = self._make_cb(choice)
@@ -2128,36 +2867,40 @@ class RPSView(discord.ui.View):
 
     def _make_cb(self, pick: str):
         async def cb(interaction: discord.Interaction):
-            if interaction.user.id != self.player.id:
-                await reply_interaction(interaction, embed=err_embed("Start your own match with `/game rps`."), ephemeral=True)
-                return
-            bot_pick = random.choice(("rock", "paper", "scissors"))
-            if pick == bot_pick:
-                result = "🤝 **Tie!** Great minds think alike."
-                color = INFO_COLOR
-            elif self.BEATS[pick] == bot_pick:
-                result = "🏆 **You win!** +`30 XP` 🔥"
-                color = SUCCESS_COLOR
-                cfg = get_loaded_config(interaction.guild_id)
-                if cfg:
-                    await grant_xp(interaction.guild, self.player, cfg, 30, bypass_cooldown=True)
-            else:
-                result = "💀 **F0RB1D wins!** Too predictable."
-                color = BRAND_COLOR
+            async with self._lock:
+                if self.done:
+                    return
+                if interaction.user.id != self.player.id:
+                    await reply_interaction(interaction, embed=err_embed("Start your own match with `/game rps`."), ephemeral=True)
+                    return
+                self.done = True
+                bot_pick = random.choice(("rock", "paper", "scissors"))
+                if pick == bot_pick:
+                    result = "🤝 **Tie!** Great minds think alike."
+                    color = INFO_COLOR
+                elif self.BEATS[pick] == bot_pick:
+                    cfg = get_loaded_config(interaction.guild_id)
+                    xp_g, fc_g = (await grant_game_reward(interaction.guild, self.player, cfg, 25, 20)) if cfg else (0, 0)
+                    bonus = f"+`{xp_g} XP`" + (f" · +`{fc_g} {CURRENCY_SYM}`" if fc_g else " *(daily game FC cap reached)*")
+                    result = f"🏆 **You win!** {bonus} 🔥"
+                    color = SUCCESS_COLOR
+                else:
+                    result = "💀 **F0RB1D wins!** Too predictable."
+                    color = BRAND_COLOR
 
-            for child in self.children:
-                child.disabled = True
-            e = brand_embed(
-                title="🎮 ROCK · PAPER · SCISSORS",
-                description=(
-                    f"You: {self.ICONS[pick]} **{pick.title()}**\n"
-                    f"F0RB1D: {self.ICONS[bot_pick]} **{bot_pick.title()}**\n\n{result}"
-                ),
-                color=color,
-                footer="F0RB1D // ARCADE",
-                timestamp=False,
-            )
-            await edit_interaction(interaction, embed=e, view=self)
+                for child in self.children:
+                    child.disabled = True
+                e = brand_embed(
+                    title="🎮 ROCK · PAPER · SCISSORS",
+                    description=(
+                        f"You: {self.ICONS[pick]} **{pick.title()}**\n"
+                        f"F0RB1D: {self.ICONS[bot_pick]} **{bot_pick.title()}**\n\n{result}"
+                    ),
+                    color=color,
+                    footer="F0RB1D // ARCADE",
+                    timestamp=False,
+                )
+                await edit_interaction(interaction, embed=e, view=self)
         return cb
 
 class TriviaView(discord.ui.View):
@@ -2170,6 +2913,7 @@ class TriviaView(discord.ui.View):
         self.options = options
         self.answer_idx = answer_idx
         self.answered = False
+        self._lock = asyncio.Lock()
         for i in range(min(4, len(options))):
             btn = discord.ui.Button(label=self.LETTERS[i], style=discord.ButtonStyle.secondary, row=0)
             btn.callback = self._make_cb(i)
@@ -2177,38 +2921,39 @@ class TriviaView(discord.ui.View):
 
     def _make_cb(self, pick: int):
         async def cb(interaction: discord.Interaction):
-            if self.answered:
-                return
-            if interaction.user.id != self.player.id:
-                await reply_interaction(interaction, embed=err_embed("Run `/game trivia` to get your own question!"), ephemeral=True)
-                return
-            self.answered = True
-            for i, child in enumerate(self.children):
-                child.disabled = True
-                if i == self.answer_idx:
-                    child.style = discord.ButtonStyle.success
-                elif i == pick and pick != self.answer_idx:
-                    child.style = discord.ButtonStyle.danger
+            async with self._lock:
+                if self.answered:
+                    return
+                if interaction.user.id != self.player.id:
+                    await reply_interaction(interaction, embed=err_embed("Run `/game trivia` to get your own question!"), ephemeral=True)
+                    return
+                self.answered = True
+                for i, child in enumerate(self.children):
+                    child.disabled = True
+                    if i == self.answer_idx:
+                        child.style = discord.ButtonStyle.success
+                    elif i == pick and pick != self.answer_idx:
+                        child.style = discord.ButtonStyle.danger
 
-            if pick == self.answer_idx:
-                verdict = "✅ **Correct!** Earned **`+40 XP`** 🧠🔥"
-                color = SUCCESS_COLOR
-                cfg = get_loaded_config(interaction.guild_id)
-                if cfg:
-                    await grant_xp(interaction.guild, self.player, cfg, 40, bypass_cooldown=True)
-            else:
-                verdict = f"❌ **Wrong!** Answer was **{self.LETTERS[self.answer_idx]}) {self.options[self.answer_idx]}**"
-                color = ERROR_COLOR
+                if pick == self.answer_idx:
+                    cfg = get_loaded_config(interaction.guild_id)
+                    xp_g, fc_g = (await grant_game_reward(interaction.guild, self.player, cfg, 40, 30)) if cfg else (0, 0)
+                    bonus = f"`+{xp_g} XP`" + (f" · `+{fc_g} {CURRENCY_SYM}`" if fc_g else "")
+                    verdict = f"✅ **Correct!** Earned **{bonus}** 🧠🔥"
+                    color = SUCCESS_COLOR
+                else:
+                    verdict = f"❌ **Wrong!** Answer was **{self.LETTERS[self.answer_idx]}) {self.options[self.answer_idx]}**"
+                    color = ERROR_COLOR
 
-            opts_txt = "\n".join(f"`{self.LETTERS[i]}` {opt}" for i, opt in enumerate(self.options))
-            e = brand_embed(
-                title="🧠 F0RB1D TRIVIA",
-                description=f"**{self.question}**\n\n{opts_txt}\n\n{verdict}",
-                color=color,
-                footer="F0RB1D // ARCADE",
-                timestamp=False,
-            )
-            await edit_interaction(interaction, embed=e, view=self)
+                opts_txt = "\n".join(f"`{self.LETTERS[i]}` {opt}" for i, opt in enumerate(self.options))
+                e = brand_embed(
+                    title="🧠 F0RB1D TRIVIA",
+                    description=f"**{self.question}**\n\n{opts_txt}\n\n{verdict}",
+                    color=color,
+                    footer="F0RB1D // ARCADE",
+                    timestamp=False,
+                )
+                await edit_interaction(interaction, embed=e, view=self)
         return cb
 
 # ============================================================
@@ -2231,8 +2976,7 @@ def _build_sys_prompt(channel_name: str, vibe_key: str, user_name: str, server_b
         f"PERSONALITY VIBE:\n- {vibe_desc}\n"
     )
     if server_brain.strip():
-        clean_brain = server_brain.strip()[:MAX_BRAIN_CHARS]
-        sys_prompt += f"SERVER KNOWLEDGE (use this when answering questions about this Discord server):\n{clean_brain}\n"
+        sys_prompt += f"SERVER KNOWLEDGE (use this when answering questions about this Discord server):\n{server_brain.strip()[:MAX_BRAIN_CHARS]}\n"
 
     if any(k in ch for k in ("code", "coding", "dev", "luau", "python", "script", "ui")):
         sys_prompt += "CHANNEL CONTEXT: Programming & tech. Give clean code snippets and crisp, expert answers.\n"
@@ -2264,12 +3008,13 @@ def _trim_history(hist: List[Dict[str, str]]) -> List[Dict[str, str]]:
     return hist
 
 # ============================================================
-# BOT CLASS (Zero-Hang Watchdog + Custom Keepalive Connector)
+# BOT CLASS (Zero-Hang Watchdog + Voice + Anti-Nuke + Auto-Guard)
 # ============================================================
 intents = discord.Intents.none()
 intents.guilds = True
 intents.members = True
 intents.moderation = True
+intents.voice_states = True
 intents.guild_messages = True
 intents.message_content = True
 
@@ -2310,13 +3055,18 @@ class F0RB1DBot(discord.Client):
         for loop_task in (self._master_ticker, self._prune_ticker, self._watchdog_ticker):
             if loop_task.is_running():
                 loop_task.cancel()
+        for ms in list(_music_sessions.values()):
+            ms.cancel_idle()
+            ms.queue.clear()
+        for vc in list(self.voice_clients):
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
         await super().close()
         if self._owned_connector and not self._owned_connector.closed:
             await self._owned_connector.close()
 
-    # --------------------------------------------------------
-    # ZERO-HANG GATEWAY WATCHDOG (Kills overnight zombie sockets)
-    # --------------------------------------------------------
     @tasks.loop(seconds=30)
     async def _watchdog_ticker(self):
         global _watchdog_restarts
@@ -2343,9 +3093,6 @@ class F0RB1DBot(discord.Client):
     async def _watchdog_error(self, error: BaseException):
         log.error("watchdog_ticker error", exc_info=error)
 
-    # --------------------------------------------------------
-    # MASTER TICKER (Drops + Giveaways + Upstash Flush)
-    # --------------------------------------------------------
     @tasks.loop(seconds=20)
     async def _master_ticker(self):
         if not self.is_ready():
@@ -2364,7 +3111,6 @@ class F0RB1DBot(discord.Client):
                     if now - last >= interval:
                         trigger_drop_now(self, feat, guild_id, cid, c)
 
-            # Auto-finalize expired giveaways & prune old ended ones (>7d)
             gws = cfg.get("giveaways", {})
             for gw_id, gw in list(gws.items()):
                 if not gw.get("ended") and now >= float(gw.get("ends_at", 0)):
@@ -2405,6 +3151,32 @@ class F0RB1DBot(discord.Client):
     async def on_resumed(self):
         self._last_ready_change = time.monotonic()
 
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        """Enforces 5-minute empty-VC auto-leave & cleans ghost sessions on force-disconnect."""
+        guild = member.guild
+        if self.user and member.id == self.user.id and after.channel is None:
+            ms = _music_sessions.pop(guild.id, None)
+            if ms:
+                ms.cancel_idle()
+                ms.queue.clear()
+                ms.current = None
+            return
+
+        vc = guild.voice_client
+        if not vc or not vc.is_connected() or not vc.channel:
+            return
+        if before.channel != vc.channel and after.channel != vc.channel:
+            return
+
+        ms = _music_sessions.get(guild.id)
+        if not ms:
+            return
+        humans = [m for m in vc.channel.members if not m.bot]
+        if not humans:
+            ms.schedule_idle_leave("5 minutes with nobody in the voice channel")
+        elif vc.is_playing() or vc.is_paused():
+            ms.cancel_idle()
+
     async def on_guild_join(self, guild: discord.Guild):
         try:
             cfg = await load_guild_config(guild.id)
@@ -2419,10 +3191,9 @@ class F0RB1DBot(discord.Client):
                 title="⚡ F0RB1D AI ONLINE",
                 description=(
                     "Thanks for adding **F0RB1D AI**! 🔥\n\n"
-                    "▸ **Admins:** Run `/help` in any channel for your **private Admin Hub**.\n"
-                    "▸ **Security:** Protect your server with `/antinuke setup` & `/guard setup`.\n"
-                    "▸ **AI Brain:** Teach me your server info with `/ai brain-set`.\n"
-                    "▸ **Members:** Mention me to chat, run `/tldr`, `/rank`, or `/game trivia`."
+                    "▸ **Everyone:** Run `/help`, `/ask`, `/daily`, `/profile`, `/game`, or `/music play`.\n"
+                    "▸ **Admins:** Run `/admin` in any channel for your **private Admin Hub**.\n"
+                    "▸ **Protection:** Arm Anti-Nuke & Auto-Guard via `/security`."
                 ),
                 color=BRAND_COLOR,
                 footer="F0RB1D // READY",
@@ -2437,9 +3208,6 @@ class F0RB1DBot(discord.Client):
         cleanup_guild_memory(guild.id)
         log.info("Cleaned up memory after leaving guild %s", guild.id)
 
-    # --------------------------------------------------------
-    # PERSISTENT COMPONENT ROUTER (Roles, Tickets, Giveaways, Polls)
-    # --------------------------------------------------------
     async def on_interaction(self, interaction: discord.Interaction):
         if interaction.type != discord.InteractionType.component:
             return
@@ -2460,15 +3228,18 @@ class F0RB1DBot(discord.Client):
         parts = custom_id.split(":")
         kind = parts[1] if len(parts) > 1 else ""
 
-        # 1) Self-Role Toggle: f0rb1d:role:<role_id>
+        # 1) Self-Role Toggle with runtime dangerous-role guard
         if kind == "role" and len(parts) == 3:
             role_id = int(parts[2])
             role = interaction.guild.get_role(role_id)
             if not role:
                 await reply_interaction(interaction, embed=err_embed("That role no longer exists."), ephemeral=True)
                 return
+            if is_dangerous_role(role):
+                await reply_interaction(interaction, embed=shield_embed("Blocked: privileged roles cannot be self-assigned."), ephemeral=True)
+                return
             if not interaction.guild.me.guild_permissions.manage_roles or role >= interaction.guild.me.top_role:
-                await reply_interaction(interaction, embed=err_embed("I need `Manage Roles` above that role."), ephemeral=True)
+                await reply_interaction(interaction, embed=err_embed("Bot needs `Manage Roles` above that role."), ephemeral=True)
                 return
             if role in interaction.user.roles:
                 await interaction.user.remove_roles(role, reason="F0RB1D Self-Role toggle")
@@ -2478,7 +3249,7 @@ class F0RB1DBot(discord.Client):
                 await reply_interaction(interaction, embed=ok_embed(f"Added role {role.mention}! ✨"), ephemeral=True)
             return
 
-        # 2) Debate Poll Vote: f0rb1d:poll:<poll_id>:<agree|disagree>
+        # 2) Debate Poll Vote
         if kind == "poll" and len(parts) == 4:
             poll_id, side = parts[2], parts[3]
             pdata = _poll_votes.get(poll_id)
@@ -2496,7 +3267,7 @@ class F0RB1DBot(discord.Client):
             await edit_interaction(interaction, embed=e, view=make_poll_view(poll_id))
             return
 
-        # 3) Giveaway Enter / Reroll: f0rb1d:gw:<enter|reroll>:<gw_id>
+        # 3) Giveaway Enter / Reroll
         if kind == "gw" and len(parts) == 4:
             action, gw_id = parts[2], parts[3]
             cfg = await ensure_guild_config(interaction)
@@ -2537,7 +3308,7 @@ class F0RB1DBot(discord.Client):
                 await finalize_giveaway(self, interaction.guild_id, gw_id, reroll=True)
                 return
 
-        # 4) Support Tickets: f0rb1d:ticket:<open|close>
+        # 4) Support Tickets
         if kind == "ticket" and len(parts) == 3:
             action = parts[2]
             cfg = await ensure_guild_config(interaction)
@@ -2564,7 +3335,7 @@ class F0RB1DBot(discord.Client):
                     )
                     await thread.add_user(interaction.user)
                 except discord.HTTPException as ex:
-                    await reply_interaction(interaction, embed=err_embed(f"Could not create ticket thread (`HTTP {ex.status}`)."), ephemeral=True)
+                    await reply_interaction(interaction, embed=err_embed(f"Could not create ticket (`HTTP {ex.status}`)."), ephemeral=True)
                     return
 
                 tcfg = cfg.get("tickets", {})
@@ -2637,9 +3408,7 @@ class F0RB1DBot(discord.Client):
                 except discord.HTTPException:
                     pass
 
-    # --------------------------------------------------------
-    # ANTI-NUKE AUDIT LOG ENGINE
-    # --------------------------------------------------------
+    # Anti-Nuke Audit Log Watcher
     async def _check_antinuke(self, guild: discord.Guild, action: discord.AuditLogAction, target_id: int, label: str):
         cfg = await load_guild_config(guild.id)
         if not cfg or not cfg["antinuke"].get("enabled"):
@@ -2678,7 +3447,7 @@ class F0RB1DBot(discord.Client):
         _nuke_punished[key] = now
         dq.clear()
         punish = cfg["antinuke"].get("action", "strip")
-        outcome = "Alert logged (could not punish due to role hierarchy)"
+        outcome = "Alert logged (move F0RB1D role higher to auto-punish)"
 
         member = guild.get_member(actor.id)
         if member is None:
@@ -2696,14 +3465,7 @@ class F0RB1DBot(discord.Client):
                     await guild.kick(member, reason=f"F0RB1D Anti-Nuke: rapid {label}")
                     outcome = "Kicked immediately 👢"
                 elif guild.me.guild_permissions.manage_roles:
-                    dangerous = [
-                        r for r in member.roles
-                        if not r.is_default() and r < guild.me.top_role and (
-                            r.permissions.administrator or r.permissions.ban_members
-                            or r.permissions.kick_members or r.permissions.manage_channels
-                            or r.permissions.manage_roles or r.permissions.manage_guild
-                        )
-                    ]
+                    dangerous = [r for r in member.roles if r < guild.me.top_role and is_dangerous_role(r) and not r.is_default() and not r.managed]
                     if dangerous:
                         await member.remove_roles(*dangerous, reason=f"F0RB1D Anti-Nuke: rapid {label}")
                         outcome = f"Stripped `{len(dangerous)}` dangerous role(s) 🛡️"
@@ -2731,9 +3493,6 @@ class F0RB1DBot(discord.Client):
     async def on_member_ban(self, guild: discord.Guild, user: Union[discord.User, discord.Member]):
         spawn_task(self._check_antinuke(guild, discord.AuditLogAction.ban, user.id, "member ban"))
 
-    # --------------------------------------------------------
-    # SNIPE TRACKER + MEMBER EVENTS
-    # --------------------------------------------------------
     async def on_message_delete(self, message: discord.Message):
         if not message.guild or message.author.bot:
             return
@@ -2791,9 +3550,6 @@ class F0RB1DBot(discord.Client):
         except Exception as e:
             log.warning("on_raw_member_remove failed (%s): %s", guild.id, e)
 
-    # --------------------------------------------------------
-    # ON_MESSAGE: Auto-Guard -> XP -> AI Core
-    # --------------------------------------------------------
     async def on_message(self, message: discord.Message):
         try:
             await self._handle_message(message)
@@ -2874,17 +3630,8 @@ class F0RB1DBot(discord.Client):
         if await self._run_auto_guard(message, cfg):
             return
 
-        # 2) Lightweight XP gain (once per 60s)
-        if isinstance(message.author, discord.Member) and len(message.content.strip()) >= 3:
-            spawn_task(
-                grant_xp(
-                    message.guild,
-                    message.author,
-                    cfg,
-                    random.randint(15, 25),
-                    channel=message.channel,
-                )
-            )
+        # 2) Anti-Farm Smart Chatter Rewards (XP + FORB1D Credits)
+        spawn_task(award_chat_activity(message, cfg))
 
         # 3) AI Chat Core
         if not cfg["ai_enabled"] or not can_send_in(message.channel):
@@ -3053,11 +3800,7 @@ class F0RB1DBot(discord.Client):
                         pass
                     return
                 img_bytes, filename = img_res
-                e = brand_embed(
-                    title=f"🎨 {clean}"[:250],
-                    color=BRAND_COLOR,
-                    footer="F0RB1D // IMAGE ENGINE",
-                )
+                e = brand_embed(title=f"🎨 {clean}"[:250], color=BRAND_COLOR, footer="F0RB1D // IMAGE ENGINE")
                 e.set_image(url=f"attachment://{filename}")
                 try:
                     await message.reply(embed=e, file=discord.File(io.BytesIO(img_bytes), filename=filename))
@@ -3077,7 +3820,7 @@ class F0RB1DBot(discord.Client):
                 log.warning("AI reply failed: %s", e)
 
 # ============================================================
-# COMMAND REGISTRATION (Cleanly Bound Per Bot Instance)
+# COMMAND REGISTRATION (Clean Split: 11 Member + 6 Admin Groups)
 # ============================================================
 ADMIN_PERM = discord.Permissions(administrator=True)
 MOD_PERM = discord.Permissions(moderate_members=True)
@@ -3085,28 +3828,69 @@ MOD_PERM = discord.Permissions(moderate_members=True)
 def register_bot_commands(client: F0RB1DBot):
     tree = client.tree
 
-    # --------------------------------------------------------
-    # 1. PRIVATE TABBED ADMIN HUB (/help)
-    # --------------------------------------------------------
-    @tree.command(name="help", description="Open the private Tabbed Admin Control Hub.")
+    # ========================================================
+    # A. MEMBER-VISIBLE COMMANDS (Everyone Can Use These!)
+    # ========================================================
+
+    @tree.command(name="help", description="Explore F0RB1D AI commands, Vault, Games & Music.")
     @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
     async def help_cmd(interaction: discord.Interaction):
-        cfg = await ensure_guild_config(interaction, ephemeral=True)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
-            return
+        is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
         await reply_interaction(
             interaction,
-            embed=build_help_embed(cfg, interaction.channel_id, "drops"),
-            view=HelpView(cfg, interaction.channel_id, tab="drops", interaction=interaction),
+            embed=build_member_help_embed("ai"),
+            view=MemberHelpView(is_admin=is_admin, tab="ai", interaction=interaction),
             ephemeral=True,
         )
 
-    # --------------------------------------------------------
-    # 2. AI SUPERPOWERS (/tldr + Context Menu Apps + /ai group)
-    # --------------------------------------------------------
+    @tree.command(name="ask", description="Ask F0RB1D AI anything from any channel.")
+    @app_commands.guild_only()
+    @app_commands.checks.cooldown(1, 5.0, key=lambda i: (i.guild_id, i.user.id))
+    async def ask_cmd(interaction: discord.Interaction, prompt: str):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        if not cfg["ai_enabled"]:
+            await reply_interaction(interaction, embed=err_embed("AI is currently disabled in this server."), ephemeral=True)
+            return
+
+        now = time.time()
+        while global_ai_calls and (now - global_ai_calls[0]) > AI_CALL_WINDOW:
+            global_ai_calls.popleft()
+        if len(global_ai_calls) >= GLOBAL_AI_LIMIT:
+            await reply_interaction(interaction, embed=err_embed("F0RB1D AI is experiencing high traffic — try again in a few seconds. ⏳"), ephemeral=True)
+            return
+        global_ai_calls.append(now)
+
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=False)
+
+        sys_p = _build_sys_prompt(
+            getattr(interaction.channel, "name", "general"),
+            cfg.get("vibe", "hype"),
+            interaction.user.display_name,
+            cfg.get("brain", ""),
+        )
+        reply = await ai_chat([{"role": "system", "content": sys_p}, {"role": "user", "content": prompt[:MAX_MESSAGE_CHARS]}])
+        if not reply:
+            await reply_interaction(interaction, embed=err_embed("Core AI is cooling down — try again shortly. ⏳"), ephemeral=True)
+            return
+        if "[CREATOR_SHIELD]" in reply:
+            await reply_interaction(interaction, embed=shield_embed("Watch the tone — **FORB1D** built this core. Zero disrespect tolerated. 👑"), ephemeral=False)
+            return
+        if "[SHIELD_ACTIVATED]" in reply:
+            await reply_interaction(interaction, embed=shield_embed("Nice try — prompt injection blocked. 🛑"), ephemeral=False)
+            return
+
+        e = brand_embed(
+            description=f"**Q:** {prompt[:200]}\n\n{reply[:3600]}",
+            color=BRAND_COLOR,
+            footer=f"Asked by {interaction.user.display_name} · F0RB1D // AI",
+            timestamp=False,
+        )
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
     @tree.command(name="tldr", description="AI recap of the latest messages in this channel.")
     @app_commands.guild_only()
     @app_commands.checks.cooldown(1, 20.0, key=lambda i: (i.guild_id, i.user.id))
@@ -3118,7 +3902,7 @@ def register_bot_commands(client: F0RB1DBot):
                 if not m.author.bot and m.content.strip():
                     lines.append(f"{m.author.display_name}: {m.content.strip()[:220]}")
         except discord.HTTPException:
-            await reply_interaction(interaction, embed=err_embed("Cannot read message history in this channel."), ephemeral=True)
+            await reply_interaction(interaction, embed=err_embed("Cannot read message history here."), ephemeral=True)
             return
 
         if len(lines) < 3:
@@ -3128,20 +3912,14 @@ def register_bot_commands(client: F0RB1DBot):
         lines.reverse()
         recap = await ai_chat(
             [
-                {
-                    "role": "system",
-                    "content": (
-                        "Summarize this Discord chat into 3–5 crisp bullet points starting with `▸ `. "
-                        "Highlight key topics, decisions, or funny moments. No Markdown tables, no intro fluff."
-                    ),
-                },
+                {"role": "system", "content": "Summarize this Discord chat into 3–5 crisp bullet points starting with `▸ `. Highlight key topics, decisions, or funny moments. No Markdown tables."},
                 {"role": "user", "content": "\n".join(lines)[:3200]},
             ],
             max_tokens=320,
             timeout_s=12.0,
         )
         if not recap:
-            await reply_interaction(interaction, embed=err_embed("AI Engine busy — try `/tldr` again in a moment."), ephemeral=False)
+            await reply_interaction(interaction, embed=err_embed("AI Engine busy — try `/tldr` again shortly."), ephemeral=False)
             return
 
         e = brand_embed(
@@ -3171,8 +3949,11 @@ def register_bot_commands(client: F0RB1DBot):
         if not out:
             await reply_interaction(interaction, embed=err_embed("AI Engine busy right now."), ephemeral=True)
             return
-        e = brand_embed(title="🧠 MESSAGE BREAKDOWN", description=out[:3500], color=INFO_COLOR, footer="F0RB1D // AI CONTEXT", timestamp=False)
-        await reply_interaction(interaction, embed=e, ephemeral=True)
+        await reply_interaction(
+            interaction,
+            embed=brand_embed(title="🧠 MESSAGE BREAKDOWN", description=out[:3500], color=INFO_COLOR, footer="F0RB1D // AI CONTEXT", timestamp=False),
+            ephemeral=True,
+        )
 
     @tree.context_menu(name="F0RB1D: Translate")
     @app_commands.guild_only()
@@ -3193,12 +3974,977 @@ def register_bot_commands(client: F0RB1DBot):
         if not out:
             await reply_interaction(interaction, embed=err_embed("AI Engine busy right now."), ephemeral=True)
             return
-        e = brand_embed(title="🌐 TRANSLATION", description=out[:3500], color=INFO_COLOR, footer="F0RB1D // TRANSLATE", timestamp=False)
+        await reply_interaction(
+            interaction,
+            embed=brand_embed(title="🌐 TRANSLATION", description=out[:3500], color=INFO_COLOR, footer="F0RB1D // TRANSLATE", timestamp=False),
+            ephemeral=True,
+        )
+
+    @tree.command(name="profile", description="View your (or another member's) Level, XP, FORB1D Credits & Title.")
+    @app_commands.guild_only()
+    async def profile_cmd(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        target = member or interaction.user
+        users = cfg["econ"]["users"]
+        u = _normalize_user_econ(users.get(str(target.id), {}))
+        lvl = xp_to_level(u["xp"])
+        cur_f = level_to_xp(lvl)
+        nxt_f = level_to_xp(lvl + 1)
+        prog = (u["xp"] - cur_f) / max(1, nxt_f - cur_f)
+
+        ranked = sorted(users.items(), key=lambda kv: kv[1]["xp"], reverse=True)
+        pos = next((i + 1 for i, (uid, _) in enumerate(ranked) if uid == str(target.id)), None)
+        rank_str = f"#{pos}" if pos else "Unranked"
+        title_str = BUILT_IN_TITLES[u["title"]][0] if u["title"] in BUILT_IN_TITLES else "Member"
+
+        e = brand_embed(
+            description=(
+                f"🏷️ **{title_str}** · Rank **`{rank_str}`**\n"
+                f"`{progress_bar(prog, 12)}` **{round(prog * 100)}%** (Lv.`{lvl}`)\n"
+                f"⭐ `{u['xp']:,}` / `{nxt_f:,} XP`"
+            ),
+            color=BRAND_COLOR,
+            footer="F0RB1D // PROFILE",
+            timestamp=False,
+        )
+        e.set_author(name=f"{target.display_name}", icon_url=target.display_avatar.url)
+        e.set_thumbnail(url=target.display_avatar.url)
+        e.add_field(name=f"{CURRENCY_SYM}", value=f"`{u['fc']:,}`", inline=True)
+        e.add_field(name="🔥 Streak", value=f"`{u['streak']}d`", inline=True)
+        e.add_field(name="💬 Chats", value=f"`{u['msgs']:,}`", inline=True)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @tree.command(name="daily", description="Claim your daily FORB1D Credits & XP with streak multiplier.")
+    @app_commands.guild_only()
+    async def daily_cmd(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        if not cfg["econ"].get("enabled", True):
+            await reply_interaction(interaction, embed=err_embed("Economy & XP are disabled in this server."), ephemeral=True)
+            return
+
+        now = time.time()
+        async with _get_econ_lock(interaction.guild_id):
+            u = _get_user_econ(cfg, interaction.user.id)
+            elapsed = now - u["daily_ts"]
+            if elapsed < DAILY_COOLDOWN_S:
+                rem = int(DAILY_COOLDOWN_S - elapsed)
+                h, rem = divmod(rem, 3600)
+                m = rem // 60
+                await reply_interaction(interaction, embed=info_embed(f"Daily already claimed! Come back in **`{h}h {m}m`**. ⏳"), ephemeral=True)
+                return
+
+            u["streak"] = (u["streak"] + 1) if (u["daily_ts"] > 0 and elapsed <= STREAK_GRACE_S) else 1
+            mult_bonus = min(7, u["streak"]) * 25
+            fc_gain = 100 + mult_bonus
+            xp_gain = 60 + min(7, u["streak"]) * 10
+            old_lvl = xp_to_level(u["xp"])
+            u["daily_ts"] = now
+            u["fc"] = min(MAX_WALLET_FC, u["fc"] + fc_gain)
+            u["xp"] += xp_gain
+            new_lvl = xp_to_level(u["xp"])
+            _prune_guild_econ(cfg)
+            set_guild_config(interaction.guild_id, cfg)
+
+            await _handle_level_up(interaction.guild, interaction.user, cfg, u, old_lvl, new_lvl, interaction.channel)
+
+        e = brand_embed(
+            title="🎁 DAILY REWARD CLAIMED",
+            description=(
+                f"▸ **`+{fc_gain:,} {CURRENCY_SYM}`** · **`+{xp_gain} XP`**\n"
+                f"▸ **Streak:** 🔥 `{u['streak']} day(s)` · **Balance:** `{u['fc']:,} {CURRENCY_SYM}`"
+            ),
+            color=SUCCESS_COLOR,
+            footer="F0RB1D // DAILY CHECK-IN",
+            timestamp=False,
+        )
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    # /vault Economy Group (Hardened)
+    vault_group = app_commands.Group(name="vault", description=f"Spend, equip & transfer {CURRENCY_NAME} ({CURRENCY_SYM}).", guild_only=True)
+
+    @vault_group.command(name="shop", description="Browse built-in F0RB1D titles & custom server roles.")
+    async def vault_shop(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+
+        title_lines = "\n".join(
+            f"▸ `{key}` · **{label}** — `{price:,} {CURRENCY_SYM}`\n  *{desc}*"
+            for key, (label, price, desc) in BUILT_IN_TITLES.items()
+        )
+        role_items = []
+        for rid_str, meta in list(cfg["econ"]["shop_roles"].items()):
+            r = interaction.guild.get_role(int(rid_str))
+            if r and not is_dangerous_role(r):
+                role_items.append(f"▸ {r.mention} — **`{int(meta['price']):,} {CURRENCY_SYM}`** · *{meta.get('desc', 'Server perk')}*")
+
+        e = brand_embed(
+            title="🛒 F0RB1D // VAULT SHOP",
+            description="Unlock profile titles or custom server roles with **`/vault buy`**.",
+            color=BRAND_COLOR,
+            footer="F0RB1D // VAULT",
+            timestamp=False,
+        )
+        e.add_field(name="🏷️ Built-In F0RB1D Titles", value=title_lines, inline=False)
+        if role_items:
+            e.add_field(name="🎭 Server Role Perks", value="\n".join(role_items[:15]), inline=False)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @vault_group.command(name="buy", description="Buy a F0RB1D title (by key) or a server shop role.")
+    async def vault_buy(interaction: discord.Interaction, title_key: Optional[str] = None, role: Optional[discord.Role] = None):
+        if not title_key and not role:
+            await reply_interaction(interaction, embed=err_embed("Pick either a `title_key` (from `/vault shop`) or a `role`."), ephemeral=True)
+            return
+        cfg = await ensure_guild_config(interaction, ephemeral=True)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+
+        async with _get_econ_lock(interaction.guild_id):
+            u = _get_user_econ(cfg, interaction.user.id)
+
+            if title_key:
+                tk = title_key.strip().lower()
+                if tk not in BUILT_IN_TITLES:
+                    await reply_interaction(interaction, embed=err_embed("Unknown title key — check `/vault shop`."), ephemeral=True)
+                    return
+                label, price, _ = BUILT_IN_TITLES[tk]
+                if tk in u["owned"]:
+                    await reply_interaction(interaction, embed=info_embed(f"You already own **{label}**! Use `/vault equip {tk}`."), ephemeral=True)
+                    return
+                if u["fc"] < price:
+                    await reply_interaction(interaction, embed=err_embed(f"You need **`{price:,} {CURRENCY_SYM}`** (you have `{u['fc']:,}`)."), ephemeral=True)
+                    return
+                u["fc"] -= price
+                u["owned"].append(tk)
+                u["title"] = tk
+                set_guild_config(interaction.guild_id, cfg)
+                await reply_interaction(interaction, embed=ok_embed(f"Unlocked & equipped **{label}** for `{price:,} {CURRENCY_SYM}`! 🔥"), ephemeral=False)
+                return
+
+            # Server role purchase with runtime privilege-escalation check
+            rid_str = str(role.id)
+            shop_entry = cfg["econ"]["shop_roles"].get(rid_str)
+            if not shop_entry:
+                await reply_interaction(interaction, embed=err_embed("That role isn't in this server's shop."), ephemeral=True)
+                return
+            if is_dangerous_role(role):
+                await reply_interaction(interaction, embed=shield_embed("Blocked: privileged roles cannot be bought from the shop."), ephemeral=True)
+                return
+            if role in interaction.user.roles:
+                await reply_interaction(interaction, embed=info_embed(f"You already have {role.mention}."), ephemeral=True)
+                return
+            if not interaction.guild.me.guild_permissions.manage_roles or role >= interaction.guild.me.top_role:
+                await reply_interaction(interaction, embed=err_embed("Bot lacks `Manage Roles` permission above that role."), ephemeral=True)
+                return
+            price = int(shop_entry["price"])
+            if u["fc"] < price:
+                await reply_interaction(interaction, embed=err_embed(f"You need **`{price:,} {CURRENCY_SYM}`** (you have `{u['fc']:,}`)."), ephemeral=True)
+                return
+
+            try:
+                await interaction.user.add_roles(role, reason="F0RB1D Vault Shop purchase")
+            except discord.HTTPException as ex:
+                await reply_interaction(interaction, embed=err_embed(f"Could not assign role (`HTTP {ex.status}`)."), ephemeral=True)
+                return
+
+            u["fc"] -= price
+            set_guild_config(interaction.guild_id, cfg)
+            await reply_interaction(interaction, embed=ok_embed(f"Purchased role {role.mention} for `{price:,} {CURRENCY_SYM}`! ✨"), ephemeral=False)
+
+    @vault_group.command(name="equip", description="Equip a title you already own.")
+    async def vault_equip(interaction: discord.Interaction, title_key: str):
+        cfg = await ensure_guild_config(interaction, ephemeral=True)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        tk = title_key.strip().lower()
+        async with _get_econ_lock(interaction.guild_id):
+            u = _get_user_econ(cfg, interaction.user.id)
+            if tk not in u["owned"]:
+                await reply_interaction(interaction, embed=err_embed("You don't own that title yet — check `/vault shop`."), ephemeral=True)
+                return
+            u["title"] = tk
+            set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed(f"Equipped **{BUILT_IN_TITLES[tk][0]}** on your `/profile`! ✨"), ephemeral=True)
+
+    @vault_group.command(name="inventory", description="View your owned F0RB1D titles & wallet.")
+    async def vault_inventory(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=True)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        u = _normalize_user_econ(cfg["econ"]["users"].get(str(interaction.user.id), {}))
+        owned_lines = [
+            f"▸ `{k}` · **{BUILT_IN_TITLES[k][0]}**" + (" *(Equipped)*" if u["title"] == k else "")
+            for k in u["owned"]
+            if k in BUILT_IN_TITLES
+        ]
+        e = brand_embed(
+            title="🎒 YOUR VAULT",
+            description=(
+                f"**Balance:** `{u['fc']:,} {CURRENCY_SYM}`\n\n"
+                f"**Owned Titles:**\n" + ("\n".join(owned_lines) if owned_lines else "*None yet — run `/vault shop`!*")
+            ),
+            color=CARD_COLOR,
+            footer="F0RB1D // INVENTORY",
+            timestamp=False,
+        )
         await reply_interaction(interaction, embed=e, ephemeral=True)
 
+    @vault_group.command(name="pay", description="Send FORB1D Credits to another member (anti-alt protected).")
+    async def vault_pay(interaction: discord.Interaction, member: discord.Member, amount: app_commands.Range[int, 10, 25000]):
+        if member.bot or member.id == interaction.user.id:
+            await reply_interaction(interaction, embed=err_embed("Pick another human member to pay."), ephemeral=True)
+            return
+        if account_age_days(interaction.user) < MIN_ALT_AGE_DAYS or account_age_days(member) < MIN_ALT_AGE_DAYS:
+            await reply_interaction(interaction, embed=shield_embed(f"Both accounts must be at least **{MIN_ALT_AGE_DAYS} days old** to transfer `{CURRENCY_SYM}`."), ephemeral=True)
+            return
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+
+        async with _get_econ_lock(interaction.guild_id):
+            sender = _get_user_econ(cfg, interaction.user.id)
+            if sender["fc"] < amount:
+                await reply_interaction(interaction, embed=err_embed(f"Insufficient balance (`{sender['fc']:,} {CURRENCY_SYM}`)."), ephemeral=True)
+                return
+            if sender["day_sent_fc"] + amount > DAILY_SEND_FC_CAP:
+                rem = max(0, DAILY_SEND_FC_CAP - sender["day_sent_fc"])
+                await reply_interaction(interaction, embed=shield_embed(f"Daily transfer cap reached (`{rem:,} {CURRENCY_SYM}` left today)."), ephemeral=True)
+                return
+            receiver = _get_user_econ(cfg, member.id)
+            sender["fc"] -= amount
+            sender["day_sent_fc"] += amount
+            receiver["fc"] = min(MAX_WALLET_FC, receiver["fc"] + amount)
+            set_guild_config(interaction.guild_id, cfg)
+
+        await reply_interaction(
+            interaction,
+            embed=ok_embed(f"{interaction.user.mention} sent **`{amount:,} {CURRENCY_SYM}`** to {member.mention}! ⚡"),
+            ephemeral=False,
+        )
+
+    tree.add_command(vault_group)
+
+    @tree.command(name="leaderboard", description="Live Top 10 Levels, Richest (FC) & Top Chatters.")
+    @app_commands.guild_only()
+    async def leaderboard_cmd(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        await reply_interaction(
+            interaction,
+            embed=build_leaderboard_embed(interaction.guild, cfg, "xp"),
+            view=LeaderboardView(interaction.guild, "xp"),
+            ephemeral=False,
+        )
+
+    # /game Arcade Group
+    game_group = app_commands.Group(name="game", description="Play interactive mini-games & PvP wagers!", guild_only=True)
+
+    @game_group.command(name="trivia", description="Answer an AI trivia question (+40 XP & +30 FC).")
+    @app_commands.checks.cooldown(1, 12.0, key=lambda i: (i.guild_id, i.user.id))
+    @app_commands.choices(topic=[
+        app_commands.Choice(name="🎮 Gaming", value="video games"),
+        app_commands.Choice(name="💻 Tech & Coding", value="technology and programming"),
+        app_commands.Choice(name="🌍 General Knowledge", value="general knowledge"),
+        app_commands.Choice(name="🎬 Anime & Pop Culture", value="anime and pop culture"),
+    ])
+    async def game_trivia(interaction: discord.Interaction, topic: str = "video games"):
+        await interaction.response.defer(ephemeral=False)
+        raw = await ai_chat(
+            [
+                {
+                    "role": "system",
+                    "content": 'Return ONLY valid JSON: {"q":"short trivia question","options":["a","b","c","d"],"answer":0}. answer is int 0-3. No markdown.',
+                },
+                {"role": "user", "content": f"Generate one medium-difficulty trivia question about {topic}."},
+            ],
+            max_tokens=220,
+            timeout_s=10.0,
+            temperature=0.85,
+        )
+        parsed = None
+        if raw:
+            try:
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
+                if m:
+                    parsed = json.loads(m.group(0))
+            except Exception:
+                parsed = None
+        if not (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("q"), str)
+            and isinstance(parsed.get("options"), list)
+            and len(parsed["options"]) == 4
+            and isinstance(parsed.get("answer"), int)
+            and 0 <= parsed["answer"] <= 3
+        ):
+            parsed = {
+                "q": "Which year did Discord officially launch to the public?",
+                "options": ["2013", "2015", "2017", "2018"],
+                "answer": 1,
+            }
+
+        opts = [str(o)[:80] for o in parsed["options"]]
+        opts_txt = "\n".join(f"`{TriviaView.LETTERS[i]}` {opt}" for i, opt in enumerate(opts))
+        e = brand_embed(
+            title="🧠 F0RB1D TRIVIA",
+            description=f"**{parsed['q'][:240]}**\n\n{opts_txt}\n\n*Pick A, B, C, or D within 45s to win `+40 XP` + `+30 FC`!*",
+            color=BRAND_COLOR,
+            footer="F0RB1D // ARCADE",
+            timestamp=False,
+        )
+        await reply_interaction(
+            interaction,
+            embed=e,
+            view=TriviaView(interaction.user, parsed["q"][:240], opts, parsed["answer"]),
+            ephemeral=False,
+        )
+
+    @game_group.command(name="rps", description="Play Rock-Paper-Scissors vs F0RB1D (+25 XP & +20 FC).")
+    @app_commands.checks.cooldown(1, 8.0, key=lambda i: (i.guild_id, i.user.id))
+    async def game_rps(interaction: discord.Interaction):
+        e = brand_embed(
+            title="🎮 ROCK · PAPER · SCISSORS",
+            description=f"{interaction.user.mention}, lock in your move below! ⚡",
+            color=BRAND_COLOR,
+            footer="F0RB1D // ARCADE",
+            timestamp=False,
+        )
+        await reply_interaction(interaction, embed=e, view=RPSView(interaction.user), ephemeral=False)
+
+    @game_group.command(name="tictactoe", description="Play friendly 3×3 Tic-Tac-Toe with a friend.")
+    async def game_ttt(interaction: discord.Interaction, opponent: discord.Member):
+        if opponent.bot or opponent.id == interaction.user.id:
+            await reply_interaction(interaction, embed=err_embed("Pick another human member to challenge!"), ephemeral=True)
+            return
+        v = TicTacToeView(interaction.guild, interaction.user, opponent, wager=0)
+        await reply_interaction(interaction, embed=v.status_embed(), view=v, ephemeral=False)
+        try:
+            v.message = await interaction.original_response()
+        except discord.HTTPException:
+            pass
+
+    @game_group.command(name="duel", description="Challenge a member to an escrow Tic-Tac-Toe wager duel!")
+    async def game_duel(
+        interaction: discord.Interaction,
+        opponent: discord.Member,
+        wager: app_commands.Range[int, MIN_DUEL_WAGER, MAX_DUEL_WAGER],
+    ):
+        if opponent.bot or opponent.id == interaction.user.id:
+            await reply_interaction(interaction, embed=err_embed("Pick another human member to duel."), ephemeral=True)
+            return
+        if account_age_days(interaction.user) < MIN_ALT_AGE_DAYS or account_age_days(opponent) < MIN_ALT_AGE_DAYS:
+            await reply_interaction(interaction, embed=shield_embed(f"Both accounts must be at least **{MIN_ALT_AGE_DAYS} days old** to wager `{CURRENCY_SYM}`."), ephemeral=True)
+            return
+
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        u1 = _normalize_user_econ(cfg["econ"]["users"].get(str(interaction.user.id), {}))
+        if u1["fc"] < wager:
+            await reply_interaction(interaction, embed=err_embed(f"You need **`{wager:,} {CURRENCY_SYM}`** to start this duel."), ephemeral=True)
+            return
+
+        e = brand_embed(
+            title="⚔️ PVP ESCROW DUEL CHALLENGE",
+            description=(
+                f"{interaction.user.mention} challenged {opponent.mention} to **Tic-Tac-Toe**!\n\n"
+                f"▸ **Wager:** `{wager:,} {CURRENCY_SYM}` each (Pot: **`{wager * 2:,} {CURRENCY_SYM}`**)\n"
+                f"▸ **Protection:** Funds lock in escrow on accept; draws & timeouts refund 100%."
+            ),
+            color=SHIELD_COLOR,
+            footer="F0RB1D // ESCROW DUEL",
+            timestamp=False,
+        )
+        await reply_interaction(
+            interaction,
+            embed=e,
+            view=DuelAcceptView(interaction.guild, interaction.user, opponent, wager),
+            ephemeral=False,
+        )
+
+    @game_group.command(name="8ball", description="Ask F0RB1D's sharp oracle a yes/no question.")
+    async def game_8ball(interaction: discord.Interaction, question: str):
+        e = brand_embed(
+            title="🎱 F0RB1D ORACLE",
+            description=f"**Q:** {question[:300]}\n**A:** {random.choice(EIGHT_BALL_ANSWERS)}",
+            color=CARD_COLOR,
+            footer="F0RB1D // ARCADE",
+            timestamp=False,
+        )
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    tree.add_command(game_group)
+
+    # /music VC Streaming Group (5-Min Auto-Leave)
+    music_group = app_commands.Group(name="music", description="Stream music in Voice Channels (auto-leaves after 5m idle).", guild_only=True)
+
+    @music_group.command(name="play", description="Play a song or YouTube/SoundCloud URL in your voice channel.")
+    async def music_play(interaction: discord.Interaction, query: str):
+        if not _VOICE_CRYPTO_OK or yt_dlp is None or not FFMPEG_EXE:
+            missing = []
+            if not _VOICE_CRYPTO_OK:
+                missing.append("`PyNaCl`")
+            if yt_dlp is None:
+                missing.append("`yt-dlp`")
+            if not FFMPEG_EXE:
+                missing.append("`ffmpeg/imageio-ffmpeg`")
+            await reply_interaction(
+                interaction,
+                embed=err_embed(f"Voice music dependencies missing on host: {', '.join(missing)}."),
+                ephemeral=True,
+            )
+            return
+
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.voice or not interaction.user.voice.channel:
+            await reply_interaction(interaction, embed=err_embed("Join a voice channel first! 🎧"), ephemeral=True)
+            return
+
+        target_vc = interaction.user.voice.channel
+        perms = target_vc.permissions_for(interaction.guild.me)
+        if not perms.connect or not perms.speak:
+            await reply_interaction(interaction, embed=err_embed("I need `Connect` and `Speak` permissions in your voice channel."), ephemeral=True)
+            return
+
+        safe_q, err_msg = _sanitize_music_query(query)
+        if err_msg or not safe_q:
+            await reply_interaction(interaction, embed=err_embed(err_msg or "Invalid query."), ephemeral=True)
+            return
+
+        ms = get_music_session(client, interaction.guild_id)
+        if len(ms.queue) >= MUSIC_MAX_QUEUE:
+            await reply_interaction(interaction, embed=err_embed(f"Queue is full (max **{MUSIC_MAX_QUEUE}** tracks)."), ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=False)
+
+        vc = interaction.guild.voice_client
+        try:
+            if vc is None or not vc.is_connected():
+                vc = await target_vc.connect(timeout=15.0, reconnect=True)
+            elif vc.channel != target_vc:
+                humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+                if humans and (vc.is_playing() or vc.is_paused()):
+                    await reply_interaction(interaction, embed=err_embed(f"Already playing for listeners in {vc.channel.mention}."), ephemeral=True)
+                    return
+                await vc.move_to(target_vc)
+        except Exception as e:
+            log.warning("VC connect failed (%s): %s", interaction.guild_id, e)
+            await reply_interaction(interaction, embed=err_embed("Could not connect to your voice channel right now."), ephemeral=True)
+            return
+
+        track, extract_err = await asyncio.to_thread(_extract_track_sync, safe_q)
+        if extract_err or not track:
+            if not vc.is_playing() and not vc.is_paused() and not ms.queue:
+                ms.schedule_idle_leave("5 minutes of inactivity")
+            await reply_interaction(interaction, embed=err_embed(extract_err or "Track lookup failed."), ephemeral=True)
+            return
+
+        track["requester_id"] = interaction.user.id
+        ms.text_channel_id = interaction.channel_id
+        ms.queue.append(track)
+
+        if vc.is_playing() or vc.is_paused():
+            e = brand_embed(
+                title="➕ ADDED TO QUEUE",
+                description=(
+                    f"**[{track['title']}]({track['webpage_url']})**\n"
+                    f"⏱️ `{fmt_track_time(track['duration'])}` · Position `#{len(ms.queue)}`"
+                ),
+                color=CARD_COLOR,
+                footer="F0RB1D // MUSIC",
+                timestamp=False,
+            )
+            if track.get("thumbnail"):
+                e.set_thumbnail(url=track["thumbnail"])
+            await reply_interaction(interaction, embed=e, ephemeral=False)
+        else:
+            await reply_interaction(interaction, embed=ok_embed(f"🎧 Joined {target_vc.mention} — starting **{track['title']}**!"), ephemeral=False)
+            await ms.play_next()
+
+    @music_group.command(name="skip", description="Skip the currently playing track.")
+    async def music_skip(interaction: discord.Interaction):
+        vc = interaction.guild.voice_client
+        if not vc or not (vc.is_playing() or vc.is_paused()):
+            await reply_interaction(interaction, embed=info_embed("Nothing is playing right now."), ephemeral=True)
+            return
+        vc.stop()
+        await reply_interaction(interaction, embed=ok_embed("⏭️ Skipped track."), ephemeral=False)
+
+    @music_group.command(name="pause", description="Pause playback.")
+    async def music_pause(interaction: discord.Interaction):
+        vc = interaction.guild.voice_client
+        if not vc or not vc.is_playing():
+            await reply_interaction(interaction, embed=info_embed("Nothing is actively playing."), ephemeral=True)
+            return
+        vc.pause()
+        await reply_interaction(interaction, embed=ok_embed("⏸️ Playback paused."), ephemeral=False)
+
+    @music_group.command(name="resume", description="Resume paused playback.")
+    async def music_resume(interaction: discord.Interaction):
+        vc = interaction.guild.voice_client
+        if not vc or not vc.is_paused():
+            await reply_interaction(interaction, embed=info_embed("Playback isn't paused."), ephemeral=True)
+            return
+        vc.resume()
+        await reply_interaction(interaction, embed=ok_embed("▶️ Playback resumed."), ephemeral=False)
+
+    @music_group.command(name="volume", description="Adjust playback volume (10%–100%).")
+    async def music_volume(interaction: discord.Interaction, percent: app_commands.Range[int, 10, 100]):
+        ms = get_music_session(client, interaction.guild_id)
+        ms.volume = percent / 100.0
+        vc = interaction.guild.voice_client
+        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = ms.volume
+        await reply_interaction(interaction, embed=ok_embed(f"🔊 Volume set to **`{percent}%`**."), ephemeral=False)
+
+    @music_group.command(name="nowplaying", description="See what's currently playing.")
+    async def music_np(interaction: discord.Interaction):
+        ms = _music_sessions.get(interaction.guild_id)
+        if not ms or not ms.current:
+            await reply_interaction(interaction, embed=info_embed("Nothing is playing right now."), ephemeral=True)
+            return
+        t = ms.current
+        e = brand_embed(
+            title="🎵 NOW PLAYING",
+            description=(
+                f"**[{t['title']}]({t['webpage_url']})**\n"
+                f"⏱️ `{fmt_track_time(t['duration'])}` · 🔊 `{int(ms.volume * 100)}%` · Up next: `{len(ms.queue)}`"
+            ),
+            color=BRAND_COLOR,
+            footer="F0RB1D // MUSIC",
+            timestamp=False,
+        )
+        if t.get("thumbnail"):
+            e.set_thumbnail(url=t["thumbnail"])
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @music_group.command(name="queue", description="View the upcoming song queue.")
+    async def music_queue(interaction: discord.Interaction):
+        ms = _music_sessions.get(interaction.guild_id)
+        if not ms or (not ms.current and not ms.queue):
+            await reply_interaction(interaction, embed=info_embed("The music queue is empty."), ephemeral=True)
+            return
+        lines = []
+        if ms.current:
+            lines.append(f"▶️ **Now:** {ms.current['title']} (`{fmt_track_time(ms.current['duration'])}`)")
+        for idx, item in enumerate(list(ms.queue)[:10], start=1):
+            lines.append(f"`{idx}.` {item['title']} (`{fmt_track_time(item['duration'])}`)")
+        if len(ms.queue) > 10:
+            lines.append(f"*...and {len(ms.queue) - 10} more track(s)*")
+        e = brand_embed(title="🎶 MUSIC QUEUE", description="\n".join(lines), color=CARD_COLOR, footer="F0RB1D // MUSIC", timestamp=False)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @music_group.command(name="stop", description="Stop music, clear the queue, and start the 5m idle timer.")
+    async def music_stop(interaction: discord.Interaction):
+        ms = _music_sessions.get(interaction.guild_id)
+        vc = interaction.guild.voice_client
+        if ms:
+            ms.queue.clear()
+            ms.current = None
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+        if ms and vc and vc.is_connected():
+            ms.schedule_idle_leave("5 minutes of inactivity")
+        await reply_interaction(interaction, embed=ok_embed("⏹️ Stopped playback & cleared queue."), ephemeral=False)
+
+    @music_group.command(name="leave", description="Disconnect F0RB1D from the voice channel immediately.")
+    async def music_leave(interaction: discord.Interaction):
+        ms = _music_sessions.pop(interaction.guild_id, None)
+        if ms:
+            ms.cancel_idle()
+            ms.queue.clear()
+        vc = interaction.guild.voice_client
+        if vc and vc.is_connected():
+            await vc.disconnect(force=True)
+            await reply_interaction(interaction, embed=ok_embed("👋 Disconnected from voice channel."), ephemeral=False)
+        else:
+            await reply_interaction(interaction, embed=info_embed("Not currently in a voice channel."), ephemeral=True)
+
+    tree.add_command(music_group)
+
+    # /info Utility Group
+    info_group = app_commands.Group(name="info", description="Clean server, user, avatar & snipe utilities.", guild_only=True)
+
+    @info_group.command(name="snipe", description="Reveal the most recently deleted message in THIS channel.")
+    async def info_snipe(interaction: discord.Interaction):
+        data = _snipe_cache.get((interaction.guild_id, interaction.channel_id))
+        if not data or (time.time() - data["ts"]) > SNIPE_TTL_S:
+            await reply_interaction(interaction, embed=info_embed("Nothing recently deleted in this channel."), ephemeral=False)
+            return
+        e = brand_embed(
+            description=f"> {data['content']}\n\nDeleted <t:{int(data['ts'])}:R>",
+            color=CARD_COLOR,
+            footer="F0RB1D // SNIPE",
+            timestamp=False,
+        )
+        e.set_author(name=data["author"], icon_url=data["avatar"])
+        if data.get("image"):
+            e.set_image(url=data["image"])
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @info_group.command(name="user", description="View a member's profile card.")
+    async def info_user(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+        m = member or interaction.user
+        roles = [r.mention for r in reversed(m.roles) if not r.is_default()][:8]
+        e = brand_embed(color=m.color if m.color.value else BRAND_COLOR, footer=f"ID: {m.id} · F0RB1D // INFO")
+        e.set_author(name=f"{m.display_name} (@{m.name})", icon_url=m.display_avatar.url)
+        e.set_thumbnail(url=m.display_avatar.url)
+        e.add_field(name="📅 Created", value=f"<t:{int(m.created_at.timestamp())}:R>", inline=True)
+        if m.joined_at:
+            e.add_field(name="📥 Joined", value=f"<t:{int(m.joined_at.timestamp())}:R>", inline=True)
+        e.add_field(name="🎭 Roles", value=" ".join(roles) if roles else "*None*", inline=False)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @info_group.command(name="server", description="View server overview card.")
+    async def info_server(interaction: discord.Interaction):
+        g = interaction.guild
+        e = brand_embed(
+            title=f"🏠 {g.name}",
+            color=BRAND_COLOR,
+            footer=f"ID: {g.id} · F0RB1D // INFO",
+        )
+        if g.icon:
+            e.set_thumbnail(url=g.icon.url)
+        e.add_field(name="👑 Owner", value=f"<@{g.owner_id}>", inline=True)
+        e.add_field(name="👥 Members", value=f"`{g.member_count or 0:,}`", inline=True)
+        e.add_field(name="🚀 Boosts", value=f"`Lv.{g.premium_tier}` ({g.premium_subscription_count})", inline=True)
+        e.add_field(name="💬 Channels", value=f"`{len(g.text_channels)}` text · `{len(g.voice_channels)}` voice", inline=True)
+        e.add_field(name="📅 Created", value=f"<t:{int(g.created_at.timestamp())}:R>", inline=True)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    @info_group.command(name="avatar", description="Grab a member's full-HD avatar.")
+    async def info_avatar(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+        m = member or interaction.user
+        url = m.display_avatar.replace(size=1024).url
+        e = brand_embed(title=f"🖼️ {m.display_name}'s Avatar", color=CARD_COLOR, footer="F0RB1D // AVATAR", timestamp=False)
+        e.set_image(url=url)
+        await reply_interaction(interaction, embed=e, view=MediaLinkView(url, label="Download HD"), ephemeral=False)
+
+    tree.add_command(info_group)
+
+    @tree.command(name="status", description="Live system diagnostics, uptime & module health.")
+    @app_commands.guild_only()
+    async def status_cmd(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=False)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+
+        total_m = int((time.time() - client.started_at) // 60)
+        hrs, mins = divmod(total_m, 60)
+        uptime_str = f"{hrs}h {mins}m" if hrs else f"{mins}m"
+
+        lat = client.latency
+        ping_ms = round(lat * 1000) if 0 <= lat < float("inf") else 0
+
+        active = [
+            f"{FEATURE_ICONS[k]} `{FEATURE_LABELS[k]}`"
+            for k in FEATURE_LABELS
+            if feature_is_on(cfg, interaction.channel_id, k)
+        ]
+
+        ready_tiers = sum(1 for m in AI_MODEL_CHAIN if _model_breakers[m].ok())
+        total_tiers = len(AI_MODEL_CHAIN)
+        tier_mode = "Primary" if _active_ai_tier == 1 else f"Backup #{_active_ai_tier - 1}"
+        vibe_label = AI_VIBES.get(cfg.get("vibe", "hype"), AI_VIBES["hype"])[0]
+        music_badge = "🟢 `READY`" if (_VOICE_CRYPTO_OK and yt_dlp is not None and FFMPEG_EXE) else "🟡 `SETUP`"
+
+        health_lines = (
+            f"{ai_breaker.badge()} **Core AI** · `{tier_mode}` ({ready_tiers}/{total_tiers} ready)\n"
+            f"🟢 `ARMED` **Watchdog** (`{_watchdog_restarts}` recoveries) · {music_badge} **VC Music**\n"
+            f"{unsplash_breaker.badge()} **Icons & PFPs** · {giphy_breaker.badge()} **Banners**\n"
+            f"{meme_breaker.badge()} **Memes** · {draw_breaker.badge()} **Image Engine**"
+        )
+
+        e = brand_embed(
+            title="⚡ F0RB1D // SYSTEM STATUS",
+            description="Built strictly by **FORB1D** · Apex Sovereign Engine",
+            color=BRAND_COLOR,
+            footer="F0RB1D // DIAGNOSTICS",
+        )
+        e.add_field(name="🌐 Servers", value=f"`{len(client.guilds)}`", inline=True)
+        e.add_field(name="📡 Latency", value=f"`{ping_ms}ms`", inline=True)
+        e.add_field(name="⏱️ Uptime", value=f"`{uptime_str}`", inline=True)
+        e.add_field(name="🤖 AI", value=f"{'🟢 `ON`' if cfg['ai_enabled'] else '🔴 `OFF`'} · `{vibe_label}`", inline=True)
+        e.add_field(name="🛡️ Defense", value=f"Nuke `{'ON' if cfg['antinuke']['enabled'] else 'OFF'}` · Guard `{'ON' if cfg['guard']['enabled'] else 'OFF'}`", inline=True)
+        e.add_field(name="💾 Storage", value=f"`{'Cloud' if UPSTASH_URL else 'Local'}` ({len(_guild_dirty)} sync)", inline=True)
+        e.add_field(name="📍 This Channel", value=" · ".join(active) if active else "*No modules active*", inline=False)
+        e.add_field(name="🩺 Live Modules", value=health_lines, inline=False)
+        await reply_interaction(interaction, embed=e, ephemeral=False)
+
+    # ========================================================
+    # B. ADMIN & STAFF COMMAND GROUPS (Hidden From Members)
+    # ========================================================
+
+    @tree.command(name="admin", description="Open the private Tabbed Admin Control Hub.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def admin_cmd(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction, ephemeral=True)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
+            return
+        await reply_interaction(
+            interaction,
+            embed=build_admin_embed(cfg, interaction.channel_id, "drops"),
+            view=AdminHubView(cfg, interaction.channel_id, tab="drops", interaction=interaction),
+            ephemeral=True,
+        )
+
+    # 1) /drops Group (Welcome, Leave, Revive, Memes, Icons, PFPs, Banners, Stop)
+    drops_group = app_commands.Group(
+        name="drops",
+        description="Configure welcome, leave & instant scheduled auto-drops in THIS channel.",
+        guild_only=True,
+        default_permissions=ADMIN_PERM,
+    )
+
+    @drops_group.command(name="welcome", description="Toggle welcome cards in THIS channel (+ optional DM).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_welcome(
+        interaction: discord.Interaction,
+        enabled: bool,
+        template: Optional[str] = None,
+        gif_url: Optional[str] = None,
+        dm_user: bool = True,
+    ):
+        if enabled and gif_url and not is_valid_http_url(gif_url):
+            await reply_interaction(interaction, embed=err_embed("`gif_url` must be a valid `http://` or `https://` URL."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        cid = interaction.channel_id
+        if enabled:
+            cfg["welcome"][cid] = {"template": template, "gif_url": gif_url, "dm_user": dm_user}
+            msg = f"✨ Welcome **ON** · DM: **{'Yes' if dm_user else 'No'}**\nTags: `{{user}}` `{{name}}` `{{server}}`"
+        else:
+            cfg["welcome"].pop(cid, None)
+            msg = "✨ Welcome **OFF** in this channel."
+        set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="leave", description="Toggle fast departure cards in THIS channel.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_leave(
+        interaction: discord.Interaction,
+        enabled: bool,
+        template: Optional[str] = None,
+        gif_url: Optional[str] = None,
+    ):
+        if enabled and gif_url and not is_valid_http_url(gif_url):
+            await reply_interaction(interaction, embed=err_embed("`gif_url` must be a valid `http://` or `https://` URL."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        cid = interaction.channel_id
+        if enabled:
+            cfg["leave"][cid] = {"template": template, "gif_url": gif_url}
+            msg = "🚪 Leave **ON** here (fast & reliable).\nTags: `{user}` `{name}` `{server}`"
+        else:
+            cfg["leave"].pop(cid, None)
+            msg = "🚪 Leave **OFF** in this channel."
+        set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="revive", description="Toggle AI chat reviver (drops now, then interval; Debate Polls supported).")
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.choices(ping_mode=[
+        app_commands.Choice(name="🔕 Never Ping", value="never"),
+        app_commands.Choice(name="📢 Always Ping", value="always"),
+        app_commands.Choice(name="🎲 Random Ping (25%)", value="random"),
+    ])
+    async def drops_revive(
+        interaction: discord.Interaction,
+        enabled: bool,
+        hours: int = 3,
+        ping_mode: str = "never",
+        poll_mode: bool = True,
+    ):
+        if enabled and hours < 1:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **1 hour**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            entry = {"interval": hours * 3600, "ping_mode": ping_mode, "poll_mode": poll_mode}
+            cfg["chat"][cid] = entry
+            trigger_drop_now(client, "chat", gid, cid, entry)
+            mode_txt = "Debate Poll 🔥" if poll_mode else "Question"
+            msg = f"⚡ Chat Revive **ON** ({mode_txt}) · Dropping now, then every **{hours}h** (`{ping_mode}`)"
+        else:
+            cfg["chat"].pop(cid, None)
+            _last_drop.pop((gid, "chat", cid), None)
+            msg = "⚡ Chat Revive **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="meme", description="Toggle SFW meme drops in THIS channel (drops now, then interval).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_meme(interaction: discord.Interaction, enabled: bool, minutes: int = 30):
+        if enabled and minutes < 5:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **5 minutes**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            entry = {"interval": minutes * 60}
+            cfg["meme"][cid] = entry
+            trigger_drop_now(client, "meme", gid, cid, entry)
+            msg = f"🎭 SFW Memes **ON** · Dropping first now, then every **{minutes}m**."
+        else:
+            cfg["meme"].pop(cid, None)
+            _last_drop.pop((gid, "meme", cid), None)
+            msg = "🎭 SFW Memes **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="icons", description="Toggle icon drops in THIS channel (drops now, then interval).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_icons(
+        interaction: discord.Interaction,
+        enabled: bool,
+        minutes: int = 180,
+        query: str = "icon aesthetic",
+        landscape: bool = False,
+    ):
+        if enabled and minutes < 30:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **30 minutes**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            clean_q = query.strip()[:60] or "icon aesthetic"
+            entry = {"interval": minutes * 60, "query": clean_q, "landscape": landscape}
+            cfg["icons"][cid] = entry
+            trigger_drop_now(client, "icons", gid, cid, entry)
+            msg = f"🖼️ Icons **ON** (`{clean_q}`) · Dropping first now, then every **{minutes}m**."
+        else:
+            cfg["icons"].pop(cid, None)
+            _last_drop.pop((gid, "icons", cid), None)
+            msg = "🖼️ Icons **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="male-pfp", description="Toggle Male PFP drops in THIS channel (drops now, then interval).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_male_pfp(interaction: discord.Interaction, enabled: bool, minutes: int = 60):
+        if enabled and minutes < 15:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **15 minutes**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            entry = {"interval": minutes * 60}
+            cfg["male_pfp"][cid] = entry
+            trigger_drop_now(client, "male_pfp", gid, cid, entry)
+            msg = f"🕶️ Male PFP **ON** · Dropping first now, then every **{minutes}m**."
+        else:
+            cfg["male_pfp"].pop(cid, None)
+            _last_drop.pop((gid, "male_pfp", cid), None)
+            msg = "🕶️ Male PFP **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="female-pfp", description="Toggle Female PFP drops in THIS channel (drops now, then interval).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_female_pfp(interaction: discord.Interaction, enabled: bool, minutes: int = 60):
+        if enabled and minutes < 15:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **15 minutes**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            entry = {"interval": minutes * 60}
+            cfg["female_pfp"][cid] = entry
+            trigger_drop_now(client, "female_pfp", gid, cid, entry)
+            msg = f"🌸 Female PFP **ON** · Dropping first now, then every **{minutes}m**."
+        else:
+            cfg["female_pfp"].pop(cid, None)
+            _last_drop.pop((gid, "female_pfp", cid), None)
+            msg = "🌸 Female PFP **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="banner", description="Toggle banner drops in THIS channel (drops now, then interval).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_banner(interaction: discord.Interaction, enabled: bool, minutes: int = 120):
+        if enabled and minutes < 30:
+            await reply_interaction(interaction, embed=err_embed("Minimum interval is **30 minutes**."))
+            return
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        gid, cid = interaction.guild_id, interaction.channel_id
+        if enabled:
+            entry = {"interval": minutes * 60}
+            cfg["banner"][cid] = entry
+            trigger_drop_now(client, "banner", gid, cid, entry)
+            msg = f"🎬 Banners **ON** · Dropping first now, then every **{minutes}m**."
+        else:
+            cfg["banner"].pop(cid, None)
+            _last_drop.pop((gid, "banner", cid), None)
+            msg = "🎬 Banners **OFF**."
+        set_guild_config(gid, cfg)
+        await reply_interaction(interaction, embed=ok_embed(msg))
+
+    @drops_group.command(name="stop", description="Stop active drop/AI modules in THIS channel.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def drops_stop(interaction: discord.Interaction):
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        view = StopView(cfg, interaction.channel_id, interaction=interaction)
+        e = brand_embed(
+            title="🛑 Module Control",
+            description=f"🔒 **Admin Only** · Pick any module in <#{interaction.channel_id}> to disable.",
+            color=CARD_COLOR,
+            footer="F0RB1D // MODULE STOP",
+            timestamp=False,
+        )
+        await reply_interaction(interaction, embed=e, view=view, ephemeral=True)
+
+    tree.add_command(drops_group)
+
+    # 2) /ai Admin Group
     ai_group = app_commands.Group(
         name="ai",
-        description="Configure F0RB1D AI, vibes, and Server Knowledge Brain.",
+        description="Configure F0RB1D AI, vibes, cooldown & Server Brain.",
         guild_only=True,
         default_permissions=ADMIN_PERM,
     )
@@ -3299,251 +5045,22 @@ def register_bot_commands(client: F0RB1DBot):
 
     tree.add_command(ai_group)
 
-    # --------------------------------------------------------
-    # 3. WELCOME, LEAVE & INSTANT AUTO-DROPS
-    # --------------------------------------------------------
-    @tree.command(name="welcome", description="Toggle welcome cards in THIS channel (+ optional DM).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def welcome_cmd(
-        interaction: discord.Interaction,
-        enabled: bool,
-        template: Optional[str] = None,
-        gif_url: Optional[str] = None,
-        dm_user: bool = True,
-    ):
-        if enabled and gif_url and not is_valid_http_url(gif_url):
-            await reply_interaction(interaction, embed=err_embed("`gif_url` must be a valid `http://` or `https://` URL."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        cid = interaction.channel_id
-        if enabled:
-            cfg["welcome"][cid] = {"template": template, "gif_url": gif_url, "dm_user": dm_user}
-            msg = f"✨ Welcome **ON** · DM: **{'Yes' if dm_user else 'No'}**\nTags: `{{user}}` `{{name}}` `{{server}}`"
-        else:
-            cfg["welcome"].pop(cid, None)
-            msg = "✨ Welcome **OFF** in this channel."
-        set_guild_config(interaction.guild_id, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="leave", description="Toggle departure cards in THIS channel.")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def leave_cmd(
-        interaction: discord.Interaction,
-        enabled: bool,
-        template: Optional[str] = None,
-        gif_url: Optional[str] = None,
-    ):
-        if enabled and gif_url and not is_valid_http_url(gif_url):
-            await reply_interaction(interaction, embed=err_embed("`gif_url` must be a valid `http://` or `https://` URL."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        cid = interaction.channel_id
-        if enabled:
-            cfg["leave"][cid] = {"template": template, "gif_url": gif_url}
-            msg = "🚪 Leave **ON** here (fast & reliable).\nTags: `{user}` `{name}` `{server}`"
-        else:
-            cfg["leave"].pop(cid, None)
-            msg = "🚪 Leave **OFF** in this channel."
-        set_guild_config(interaction.guild_id, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="chat-revive", description="Toggle AI chat reviver (drops now, then interval; supports Debate Polls).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    @app_commands.choices(ping_mode=[
-        app_commands.Choice(name="🔕 Never Ping", value="never"),
-        app_commands.Choice(name="📢 Always Ping", value="always"),
-        app_commands.Choice(name="🎲 Random Ping (25%)", value="random"),
-    ])
-    async def chat_revive_cmd(
-        interaction: discord.Interaction,
-        enabled: bool,
-        hours: int = 3,
-        ping_mode: str = "never",
-        poll_mode: bool = True,
-    ):
-        if enabled and hours < 1:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **1 hour**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            entry = {"interval": hours * 3600, "ping_mode": ping_mode, "poll_mode": poll_mode}
-            cfg["chat"][cid] = entry
-            trigger_drop_now(client, "chat", gid, cid, entry)
-            mode_txt = "Debate Poll 🔥" if poll_mode else "Question"
-            msg = f"⚡ Chat Revive **ON** ({mode_txt}) · Dropping now, then every **{hours}h** (`{ping_mode}`)"
-        else:
-            cfg["chat"].pop(cid, None)
-            _last_drop.pop((gid, "chat", cid), None)
-            msg = "⚡ Chat Revive **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="meme", description="Toggle SFW meme drops in THIS channel (drops now, then interval).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def meme_cmd(interaction: discord.Interaction, enabled: bool, minutes: int = 30):
-        if enabled and minutes < 5:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **5 minutes**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            entry = {"interval": minutes * 60}
-            cfg["meme"][cid] = entry
-            trigger_drop_now(client, "meme", gid, cid, entry)
-            msg = f"🎭 SFW Memes **ON** · Dropping first now, then every **{minutes}m**."
-        else:
-            cfg["meme"].pop(cid, None)
-            _last_drop.pop((gid, "meme", cid), None)
-            msg = "🎭 SFW Memes **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="icons", description="Toggle icon drops in THIS channel (drops now, then interval).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def icons_cmd(
-        interaction: discord.Interaction,
-        enabled: bool,
-        minutes: int = 180,
-        query: str = "icon aesthetic",
-        landscape: bool = False,
-    ):
-        if enabled and minutes < 30:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **30 minutes**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            clean_q = query.strip()[:60] or "icon aesthetic"
-            entry = {"interval": minutes * 60, "query": clean_q, "landscape": landscape}
-            cfg["icons"][cid] = entry
-            trigger_drop_now(client, "icons", gid, cid, entry)
-            msg = f"🖼️ Icons **ON** (`{clean_q}`) · Dropping first now, then every **{minutes}m**."
-        else:
-            cfg["icons"].pop(cid, None)
-            _last_drop.pop((gid, "icons", cid), None)
-            msg = "🖼️ Icons **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="male-pfp", description="Toggle Male PFP drops in THIS channel (drops now, then interval).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def male_pfp_cmd(interaction: discord.Interaction, enabled: bool, minutes: int = 60):
-        if enabled and minutes < 15:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **15 minutes**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            entry = {"interval": minutes * 60}
-            cfg["male_pfp"][cid] = entry
-            trigger_drop_now(client, "male_pfp", gid, cid, entry)
-            msg = f"🕶️ Male PFP **ON** · Dropping first now, then every **{minutes}m**."
-        else:
-            cfg["male_pfp"].pop(cid, None)
-            _last_drop.pop((gid, "male_pfp", cid), None)
-            msg = "🕶️ Male PFP **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="female-pfp", description="Toggle Female PFP drops in THIS channel (drops now, then interval).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def female_pfp_cmd(interaction: discord.Interaction, enabled: bool, minutes: int = 60):
-        if enabled and minutes < 15:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **15 minutes**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            entry = {"interval": minutes * 60}
-            cfg["female_pfp"][cid] = entry
-            trigger_drop_now(client, "female_pfp", gid, cid, entry)
-            msg = f"🌸 Female PFP **ON** · Dropping first now, then every **{minutes}m**."
-        else:
-            cfg["female_pfp"].pop(cid, None)
-            _last_drop.pop((gid, "female_pfp", cid), None)
-            msg = "🌸 Female PFP **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    @tree.command(name="banner", description="Toggle banner drops in THIS channel (drops now, then interval).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def banner_cmd(interaction: discord.Interaction, enabled: bool, minutes: int = 120):
-        if enabled and minutes < 30:
-            await reply_interaction(interaction, embed=err_embed("Minimum interval is **30 minutes**."))
-            return
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        gid, cid = interaction.guild_id, interaction.channel_id
-        if enabled:
-            entry = {"interval": minutes * 60}
-            cfg["banner"][cid] = entry
-            trigger_drop_now(client, "banner", gid, cid, entry)
-            msg = f"🎬 Banners **ON** · Dropping first now, then every **{minutes}m**."
-        else:
-            cfg["banner"].pop(cid, None)
-            _last_drop.pop((gid, "banner", cid), None)
-            msg = "🎬 Banners **OFF**."
-        set_guild_config(gid, cfg)
-        await reply_interaction(interaction, embed=ok_embed(msg))
-
-    # --------------------------------------------------------
-    # 4. ANTI-NUKE, AUTO-GUARD & MODERATION SUITE
-    # --------------------------------------------------------
-    antinuke_group = app_commands.Group(
-        name="antinuke",
-        description="Protect your server against rogue mass-delete or mass-ban attacks.",
+    # 3) /security Admin Group (Anti-Nuke + Auto-Guard)
+    security_group = app_commands.Group(
+        name="security",
+        description="Arm Anti-Nuke & Smart Auto-Guard protection.",
         guild_only=True,
         default_permissions=ADMIN_PERM,
     )
 
-    @antinuke_group.command(name="setup", description="Enable/configure Anti-Nuke protection.")
+    @security_group.command(name="antinuke", description="Enable/configure Anti-Nuke protection against mass deletes/bans.")
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.choices(action=[
         app_commands.Choice(name="🛡️ Strip Dangerous Roles (Recommended)", value="strip"),
         app_commands.Choice(name="👢 Kick Attacker", value="kick"),
         app_commands.Choice(name="🔨 Ban Attacker", value="ban"),
     ])
-    async def antinuke_setup(
+    async def sec_antinuke(
         interaction: discord.Interaction,
         enabled: bool,
         threshold: app_commands.Range[int, 2, 10] = 3,
@@ -3564,9 +5081,9 @@ def register_bot_commands(client: F0RB1DBot):
         state = f"🟢 **ARMED** (`{threshold}` actions/30s → `{action}`)" if enabled else "⚫ **OFF**"
         await reply_interaction(interaction, embed=ok_embed(f"🛡️ Anti-Nuke: {state}"))
 
-    @antinuke_group.command(name="whitelist", description="Add or remove a trusted admin/bot from Anti-Nuke.")
+    @security_group.command(name="whitelist", description="Trust or untrust an admin/bot on Anti-Nuke.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def antinuke_whitelist(interaction: discord.Interaction, member: discord.Member, trusted: bool):
+    async def sec_whitelist(interaction: discord.Interaction, member: discord.Member, trusted: bool):
         cfg = await ensure_guild_config(interaction)
         if cfg is None:
             await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
@@ -3583,42 +5100,9 @@ def register_bot_commands(client: F0RB1DBot):
         set_guild_config(interaction.guild_id, cfg)
         await reply_interaction(interaction, embed=ok_embed(msg))
 
-    @antinuke_group.command(name="status", description="View Anti-Nuke configuration.")
+    @security_group.command(name="guard", description="Configure Auto-Guard against scams, invites & mention spam.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def antinuke_status(interaction: discord.Interaction):
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        an = cfg["antinuke"]
-        wl_txt = ", ".join(f"<@{u}>" for u in an["whitelist"][:15]) or "*Owner only*"
-        log_txt = f"<#{an['log_channel']}>" if an.get("log_channel") else "*Not set*"
-        e = brand_embed(
-            title="🛡️ F0RB1D // ANTI-NUKE",
-            description=(
-                f"**Status:** {'🟢 `ARMED`' if an['enabled'] else '⚫ `OFF`'}\n"
-                f"**Threshold:** `{an['threshold']}` rapid actions in `30s`\n"
-                f"**Action:** `{an['action']}` · **Log:** {log_txt}\n"
-                f"**Whitelist:** {wl_txt}"
-            ),
-            color=SHIELD_COLOR,
-            footer="F0RB1D // ANTI-NUKE",
-            timestamp=False,
-        )
-        await reply_interaction(interaction, embed=e, ephemeral=True)
-
-    tree.add_command(antinuke_group)
-
-    guard_group = app_commands.Group(
-        name="guard",
-        description="Smart Auto-Guard against scam links, invites & mention spam.",
-        guild_only=True,
-        default_permissions=ADMIN_PERM,
-    )
-
-    @guard_group.command(name="setup", description="Configure Auto-Guard filters & mod-log channel.")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def guard_setup(
+    async def sec_guard(
         interaction: discord.Interaction,
         enabled: bool,
         block_invites: bool = True,
@@ -3645,30 +5129,47 @@ def register_bot_commands(client: F0RB1DBot):
             ),
         )
 
-    @guard_group.command(name="status", description="View Auto-Guard status.")
+    @security_group.command(name="status", description="Inspect Anti-Nuke & Auto-Guard settings.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def guard_status(interaction: discord.Interaction):
+    async def sec_status(interaction: discord.Interaction):
         cfg = await ensure_guild_config(interaction)
         if cfg is None:
             await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
             return
+        an = cfg["antinuke"]
         g = cfg["guard"]
-        log_txt = f"<#{g['log_channel']}>" if g.get("log_channel") else "*Not set*"
+        wl_txt = ", ".join(f"<@{u}>" for u in an["whitelist"][:12]) or "*Owner only*"
+        an_log = f"<#{an['log_channel']}>" if an.get("log_channel") else "*Not set*"
+        g_log = f"<#{g['log_channel']}>" if g.get("log_channel") else "*Not set*"
         e = brand_embed(
-            title="🧱 F0RB1D // AUTO-GUARD",
-            description=(
-                f"**Status:** {'🟢 `ARMED`' if g['enabled'] else '⚫ `OFF`'}\n"
-                f"**Block Invites:** `{g['block_invites']}` · **Block Scams:** `{g['block_scams']}`\n"
-                f"**Max Mentions:** `{g['max_mentions']}` · **Log:** {log_txt}"
-            ),
+            title="🛡️ F0RB1D // SECURITY STATUS",
             color=SHIELD_COLOR,
-            footer="F0RB1D // AUTO-GUARD",
+            footer="F0RB1D // DEFENSE",
             timestamp=False,
+        )
+        e.add_field(
+            name="🚨 Anti-Nuke",
+            value=(
+                f"State: {'🟢 `ARMED`' if an['enabled'] else '⚫ `OFF`'}\n"
+                f"Limit: `{an['threshold']}/30s` → `{an['action']}` · Log: {an_log}\n"
+                f"Whitelist: {wl_txt}"
+            ),
+            inline=False,
+        )
+        e.add_field(
+            name="🧱 Auto-Guard",
+            value=(
+                f"State: {'🟢 `ARMED`' if g['enabled'] else '⚫ `OFF`'}\n"
+                f"Invites: `{g['block_invites']}` · Scams: `{g['block_scams']}` · Mentions: `{g['max_mentions']}`\n"
+                f"Log: {g_log}"
+            ),
+            inline=False,
         )
         await reply_interaction(interaction, embed=e, ephemeral=True)
 
-    tree.add_command(guard_group)
+    tree.add_command(security_group)
 
+    # 4) /mod Staff Group
     mod_group = app_commands.Group(
         name="mod",
         description="Moderation tools: timeout/mute, kick, ban, purge, lock & unlock.",
@@ -3756,7 +5257,7 @@ def register_bot_commands(client: F0RB1DBot):
             await reply_interaction(interaction, embed=err_embed("Bot lacks `Ban Members` permission."))
             return
         try:
-            await member.ban(reason=f"{interaction.user}: {reason}", delete_message_days=0)
+            await member.ban(reason=f"{interaction.user}: {reason}", delete_message_seconds=0)
         except discord.HTTPException as ex:
             await reply_interaction(interaction, embed=err_embed(f"Ban failed (`HTTP {ex.status}`)."))
             return
@@ -3814,19 +5315,17 @@ def register_bot_commands(client: F0RB1DBot):
 
     tree.add_command(mod_group)
 
-    # --------------------------------------------------------
-    # 5. SELF-ROLES, TICKETS, ANNOUNCEMENTS & GIVEAWAYS
-    # --------------------------------------------------------
-    roles_group = app_commands.Group(
-        name="roles",
-        description="Create persistent self-role button panels.",
+    # 5) /server Admin Group (Self-Roles, Tickets, Announce, Say, Giveaways, Shop & XP)
+    server_group = app_commands.Group(
+        name="server",
+        description="Manage Self-Roles, Tickets, Announcements, Giveaways, Shop & XP.",
         guild_only=True,
         default_permissions=ADMIN_PERM,
     )
 
-    @roles_group.command(name="panel", description="Spawn a persistent self-role button panel (up to 5 roles).")
+    @server_group.command(name="roles-panel", description="Spawn a persistent self-role button panel (blocks admin/mod roles).")
     @app_commands.checks.has_permissions(administrator=True)
-    async def roles_panel(
+    async def srv_roles_panel(
         interaction: discord.Interaction,
         title: str,
         role1: discord.Role,
@@ -3840,15 +5339,19 @@ def register_bot_commands(client: F0RB1DBot):
         seen: Set[int] = set()
         unique_roles: List[discord.Role] = []
         for r in picked:
-            if r.id not in seen and not r.is_default() and not r.managed:
-                seen.add(r.id)
-                unique_roles.append(r)
+            if r.id in seen:
+                continue
+            if is_dangerous_role(r):
+                await reply_interaction(interaction, embed=shield_embed(f"Blocked {r.mention}: privileged roles cannot be placed in self-role panels."))
+                return
+            if r >= interaction.guild.me.top_role:
+                await reply_interaction(interaction, embed=err_embed(f"Move F0RB1D AI's role above {r.mention} first."))
+                return
+            seen.add(r.id)
+            unique_roles.append(r)
 
         if not unique_roles:
-            await reply_interaction(interaction, embed=err_embed("Pick at least one assignable server role."))
-            return
-        if any(r >= interaction.guild.me.top_role for r in unique_roles):
-            await reply_interaction(interaction, embed=err_embed("Move F0RB1D AI's role above every role in the panel."))
+            await reply_interaction(interaction, embed=err_embed("Pick at least one valid role."))
             return
         if not can_send_in(interaction.channel, need_embed=True):
             await reply_interaction(interaction, embed=err_embed("Missing permission to post embeds here."))
@@ -3875,18 +5378,9 @@ def register_bot_commands(client: F0RB1DBot):
         await interaction.channel.send(embed=e, view=v)
         await reply_interaction(interaction, embed=ok_embed("Self-role panel deployed! ✨"), ephemeral=True)
 
-    tree.add_command(roles_group)
-
-    tickets_group = app_commands.Group(
-        name="tickets",
-        description="One-tap private thread support tickets with AI summaries.",
-        guild_only=True,
-        default_permissions=ADMIN_PERM,
-    )
-
-    @tickets_group.command(name="setup", description="Configure ticket staff role, archive log channel & AI assist.")
+    @server_group.command(name="tickets-setup", description="Configure ticket staff role, archive log channel & AI assist.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def tickets_setup(
+    async def srv_tickets_setup(
         interaction: discord.Interaction,
         staff_role: Optional[discord.Role] = None,
         log_channel: Optional[discord.TextChannel] = None,
@@ -3905,9 +5399,9 @@ def register_bot_commands(client: F0RB1DBot):
         set_guild_config(interaction.guild_id, cfg)
         await reply_interaction(interaction, embed=ok_embed(f"🎫 Tickets configured · AI Assist: `{ai_assist}`."))
 
-    @tickets_group.command(name="panel", description="Spawn the Support Ticket button panel in THIS channel.")
+    @server_group.command(name="tickets-panel", description="Spawn the Support Ticket button panel in THIS channel.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def tickets_panel(
+    async def srv_tickets_panel(
         interaction: discord.Interaction,
         title: str = "Support Center",
         description: str = "Need help, have a report, or want to partner? Tap below to open a private ticket.",
@@ -3925,13 +5419,9 @@ def register_bot_commands(client: F0RB1DBot):
         await interaction.channel.send(embed=e, view=make_ticket_panel_view())
         await reply_interaction(interaction, embed=ok_embed("Ticket panel deployed! 🎫"), ephemeral=True)
 
-    tree.add_command(tickets_group)
-
-    @tree.command(name="announce", description="Open the sleek popup modal to publish a branded announcement.")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
+    @server_group.command(name="announce", description="Open the sleek popup modal to publish a branded announcement.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def announce_cmd(
+    async def srv_announce(
         interaction: discord.Interaction,
         channel: Optional[discord.TextChannel] = None,
         ping_role: Optional[discord.Role] = None,
@@ -3939,16 +5429,39 @@ def register_bot_commands(client: F0RB1DBot):
         target = channel or interaction.channel
         await interaction.response.send_modal(AnnounceModal(target, ping_role))
 
-    giveaway_group = app_commands.Group(
-        name="giveaway",
-        description="Run sleek button giveaways with auto-draw & rerolls.",
-        guild_only=True,
-        default_permissions=ADMIN_PERM,
-    )
-
-    @giveaway_group.command(name="start", description="Start a giveaway in THIS channel (e.g. 10m, 2h, 1d).")
+    @server_group.command(name="say", description="Send a message or file through F0RB1D AI (max 5MB).")
     @app_commands.checks.has_permissions(administrator=True)
-    async def gw_start(
+    async def srv_say(
+        interaction: discord.Interaction,
+        text: Optional[str] = None,
+        file: Optional[discord.Attachment] = None,
+    ):
+        if not text and not file:
+            await reply_interaction(interaction, embed=err_embed("Provide text or a file attachment."))
+            return
+        if not can_send_in(interaction.channel, need_files=bool(file)):
+            await reply_interaction(interaction, embed=err_embed("Missing `Send Messages` or `Attach Files` permission."))
+            return
+        if file and file.size > MAX_SAY_FILE_BYTES:
+            await reply_interaction(interaction, embed=err_embed("File too large (max **5 MB**)."))
+            return
+        await interaction.response.defer(ephemeral=True)
+        kwargs: Dict[str, Any] = {
+            "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)
+        }
+        if text:
+            kwargs["content"] = text[:2000]
+        if file:
+            kwargs["file"] = await file.to_file()
+        try:
+            await interaction.channel.send(**kwargs)
+            await interaction.edit_original_response(embed=ok_embed("Message dispatched. ⚡"))
+        except discord.HTTPException as e:
+            await interaction.edit_original_response(embed=err_embed(f"Could not send message (`HTTP {e.status}`)."))
+
+    @server_group.command(name="giveaway-start", description="Start a giveaway in THIS channel (e.g. 10m, 2h, 1d).")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def srv_gw_start(
         interaction: discord.Interaction,
         prize: str,
         duration: str = "1h",
@@ -3980,6 +5493,7 @@ def register_bot_commands(client: F0RB1DBot):
             "ends_at": time.time() + secs,
             "host_id": interaction.user.id,
             "entries": [],
+            "winner_ids": [],
             "ended": False,
         }
         msg = await interaction.channel.send(embed=build_giveaway_embed(gw), view=make_giveaway_view(gw_id))
@@ -3988,9 +5502,9 @@ def register_bot_commands(client: F0RB1DBot):
         set_guild_config(interaction.guild_id, cfg)
         await reply_interaction(interaction, embed=ok_embed(f"🎁 Giveaway started! ID: `{gw_id}`"), ephemeral=True)
 
-    @giveaway_group.command(name="end", description="End an active giveaway immediately by its ID.")
+    @server_group.command(name="giveaway-end", description="End an active giveaway immediately by its ID.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def gw_end(interaction: discord.Interaction, giveaway_id: str):
+    async def srv_gw_end(interaction: discord.Interaction, giveaway_id: str):
         cfg = await ensure_guild_config(interaction)
         if cfg is None or giveaway_id not in cfg.get("giveaways", {}):
             await reply_interaction(interaction, embed=err_embed("Giveaway ID not found."))
@@ -3998,9 +5512,9 @@ def register_bot_commands(client: F0RB1DBot):
         await reply_interaction(interaction, embed=ok_embed("Ending giveaway & drawing winner(s)... 🎉"), ephemeral=True)
         await finalize_giveaway(client, interaction.guild_id, giveaway_id, reroll=False)
 
-    @giveaway_group.command(name="reroll", description="Reroll an ended giveaway by its ID.")
+    @server_group.command(name="giveaway-reroll", description="Reroll an ended giveaway by its ID.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def gw_reroll(interaction: discord.Interaction, giveaway_id: str):
+    async def srv_gw_reroll(interaction: discord.Interaction, giveaway_id: str):
         cfg = await ensure_guild_config(interaction)
         if cfg is None or giveaway_id not in cfg.get("giveaways", {}):
             await reply_interaction(interaction, embed=err_embed("Giveaway ID not found."))
@@ -4008,387 +5522,97 @@ def register_bot_commands(client: F0RB1DBot):
         await reply_interaction(interaction, embed=ok_embed("Rerolling winner(s)... 🔄"), ephemeral=True)
         await finalize_giveaway(client, interaction.guild_id, giveaway_id, reroll=True)
 
-    tree.add_command(giveaway_group)
-
-    # --------------------------------------------------------
-    # 6. XP, LEVELS, RANK & LEADERBOARD
-    # --------------------------------------------------------
-    xp_group = app_commands.Group(
-        name="xp",
-        description="Configure per-server XP & level-up role rewards.",
-        guild_only=True,
-        default_permissions=ADMIN_PERM,
-    )
-
-    @xp_group.command(name="toggle", description="Enable/disable XP tracking and level-up announcements.")
+    @server_group.command(name="shop-add", description="Add a cosmetic/VIP role to `/vault shop` (blocks dangerous roles).")
     @app_commands.checks.has_permissions(administrator=True)
-    async def xp_toggle(interaction: discord.Interaction, enabled: bool, announce_levelups: bool = False):
+    async def srv_shop_add(
+        interaction: discord.Interaction,
+        role: discord.Role,
+        price: app_commands.Range[int, 50, 1000000],
+        description: str = "Custom server perk",
+    ):
+        if is_dangerous_role(role):
+            await reply_interaction(interaction, embed=shield_embed(f"Blocked {role.mention}: roles with admin/mod permissions cannot be sold."))
+            return
+        if role >= interaction.guild.me.top_role:
+            await reply_interaction(interaction, embed=err_embed(f"Move F0RB1D AI's role above {role.mention} first."))
+            return
         cfg = await ensure_guild_config(interaction)
         if cfg is None:
             await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
             return
-        cfg["xp"]["enabled"] = enabled
-        cfg["xp"]["announce"] = announce_levelups
+        shop = cfg["econ"]["shop_roles"]
+        if str(role.id) not in shop and len(shop) >= MAX_SHOP_ROLES_GUILD:
+            await reply_interaction(interaction, embed=err_embed(f"Shop is full (max **{MAX_SHOP_ROLES_GUILD}** roles)."))
+            return
+        shop[str(role.id)] = {"price": int(price), "desc": description.strip()[:80]}
         set_guild_config(interaction.guild_id, cfg)
-        await reply_interaction(interaction, embed=ok_embed(f"⭐ XP **{'ON' if enabled else 'OFF'}** · Level-Up Alerts: `{announce_levelups}`"))
+        await reply_interaction(interaction, embed=ok_embed(f"🛒 Added {role.mention} to `/vault shop` for **`{price:,} {CURRENCY_SYM}`**!"))
 
-    @xp_group.command(name="reward", description="Assign a role reward for reaching a specific level.")
+    @server_group.command(name="shop-remove", description="Remove a role from `/vault shop`.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def xp_reward(interaction: discord.Interaction, level: app_commands.Range[int, 1, 100], role: Optional[discord.Role] = None):
+    async def srv_shop_remove(interaction: discord.Interaction, role: discord.Role):
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        removed = cfg["econ"]["shop_roles"].pop(str(role.id), None)
+        if not removed:
+            await reply_interaction(interaction, embed=info_embed(f"{role.mention} wasn't in the shop."))
+            return
+        set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed(f"🛒 Removed {role.mention} from `/vault shop`."))
+
+    @server_group.command(name="xp-config", description="Toggle Smart Chatter XP/FC rewards & level-up alerts.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def srv_xp_config(interaction: discord.Interaction, enabled: bool, announce_levelups: bool = False):
+        cfg = await ensure_guild_config(interaction)
+        if cfg is None:
+            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
+            return
+        cfg["econ"]["enabled"] = enabled
+        cfg["econ"]["announce"] = announce_levelups
+        set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed(f"⭐ Economy & XP **{'ON' if enabled else 'OFF'}** · Level-Up Alerts: `{announce_levelups}`"))
+
+    @server_group.command(name="xp-reward", description="Assign a cosmetic role reward for reaching a level.")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def srv_xp_reward(interaction: discord.Interaction, level: app_commands.Range[int, 1, 100], role: Optional[discord.Role] = None):
         cfg = await ensure_guild_config(interaction)
         if cfg is None:
             await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
             return
         if role is None:
-            cfg["xp"]["rewards"].pop(str(level), None)
+            cfg["econ"]["rewards"].pop(str(level), None)
             msg = f"Removed reward for **Level {level}**."
         else:
-            if role >= interaction.guild.me.top_role:
-                await reply_interaction(interaction, embed=err_embed("Move F0RB1D AI's role above that reward role."))
+            if is_dangerous_role(role):
+                await reply_interaction(interaction, embed=shield_embed(f"Blocked {role.mention}: privileged roles cannot be level rewards."))
                 return
-            cfg["xp"]["rewards"][str(level)] = role.id
+            if role >= interaction.guild.me.top_role:
+                await reply_interaction(interaction, embed=err_embed(f"Move F0RB1D AI's role above {role.mention} first."))
+                return
+            cfg["econ"]["rewards"][str(level)] = role.id
             msg = f"🏆 Reaching **Level {level}** now grants {role.mention}!"
         set_guild_config(interaction.guild_id, cfg)
         await reply_interaction(interaction, embed=ok_embed(msg))
 
-    @xp_group.command(name="reset", description="Reset all XP scores in THIS server.")
+    @server_group.command(name="xp-reset", description="Reset all XP, FORB1D Credits & streaks in THIS server.")
     @app_commands.checks.has_permissions(administrator=True)
-    async def xp_reset(interaction: discord.Interaction):
+    async def srv_xp_reset(interaction: discord.Interaction):
         cfg = await ensure_guild_config(interaction)
         if cfg is None:
             await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
             return
-        cfg["xp"]["users"] = {}
-        set_guild_config(interaction.guild_id, cfg)
-        await reply_interaction(interaction, embed=ok_embed("⭐ Server XP leaderboard reset."))
+        async with _get_econ_lock(interaction.guild_id):
+            cfg["econ"]["users"] = {}
+            set_guild_config(interaction.guild_id, cfg)
+        await reply_interaction(interaction, embed=ok_embed("⭐ Server XP & FORB1D Credits reset cleanly."))
 
-    tree.add_command(xp_group)
-
-    @tree.command(name="rank", description="Check your (or another member's) level & XP card.")
-    @app_commands.guild_only()
-    async def rank_cmd(interaction: discord.Interaction, member: Optional[discord.Member] = None):
-        cfg = await ensure_guild_config(interaction, ephemeral=False)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
-            return
-        target = member or interaction.user
-        users: Dict[str, int] = cfg["xp"]["users"]
-        xp = int(users.get(str(target.id), 0))
-        lvl = xp_to_level(xp)
-        cur_floor = level_to_xp(lvl)
-        nxt_floor = level_to_xp(lvl + 1)
-        span = max(1, nxt_floor - cur_floor)
-        prog = (xp - cur_floor) / span
-        ranked = sorted(users.items(), key=lambda kv: kv[1], reverse=True)
-        pos = next((i + 1 for i, (u, _) in enumerate(ranked) if u == str(target.id)), None)
-        rank_str = f"#{pos}" if pos else "Unranked"
-
-        e = brand_embed(
-            description=(
-                f"**Level `{lvl}`** · Rank **`{rank_str}`**\n"
-                f"`{progress_bar(prog, 12)}` **{round(prog * 100)}%**\n"
-                f"⭐ `{xp:,}` / `{nxt_floor:,} XP`"
-            ),
-            color=BRAND_COLOR,
-            footer="F0RB1D // LEVELS",
-            timestamp=False,
-        )
-        e.set_author(name=f"{target.display_name} · Rank Card", icon_url=target.display_avatar.url)
-        e.set_thumbnail(url=target.display_avatar.url)
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
-    @tree.command(name="leaderboard", description="Top 10 most active members in this server.")
-    @app_commands.guild_only()
-    async def leaderboard_cmd(interaction: discord.Interaction):
-        cfg = await ensure_guild_config(interaction, ephemeral=False)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."), ephemeral=True)
-            return
-        ranked = sorted(cfg["xp"]["users"].items(), key=lambda kv: kv[1], reverse=True)[:10]
-        if not ranked:
-            await reply_interaction(interaction, embed=info_embed("No XP recorded yet — chat or win `/game` matches to rank up!"), ephemeral=False)
-            return
-        medals = ("🥇", "🥈", "🥉")
-        lines = []
-        for idx, (uid_str, xp) in enumerate(ranked):
-            badge = medals[idx] if idx < 3 else f"`#{idx + 1}`"
-            lvl = xp_to_level(int(xp))
-            lines.append(f"{badge} <@{uid_str}> · **Lv.{lvl}** (`{int(xp):,} XP`)")
-
-        e = brand_embed(
-            title=f"🏆 {interaction.guild.name} // LEADERBOARD",
-            description="\n".join(lines),
-            color=BRAND_COLOR,
-            footer="F0RB1D // TOP 10",
-        )
-        await reply_interaction(interaction, embed=e, ephemeral=False)
+    tree.add_command(server_group)
 
     # --------------------------------------------------------
-    # 7. INTERACTIVE ARCADE GAMES (/game)
+    # GLOBAL SLASH ERROR HANDLER
     # --------------------------------------------------------
-    game_group = app_commands.Group(name="game", description="Play interactive mini-games and win bonus XP!", guild_only=True)
-
-    @game_group.command(name="trivia", description="Answer an AI-crafted trivia question for +40 XP.")
-    @app_commands.choices(topic=[
-        app_commands.Choice(name="🎮 Gaming", value="video games"),
-        app_commands.Choice(name="💻 Tech & Coding", value="technology and programming"),
-        app_commands.Choice(name="🌍 General Knowledge", value="general knowledge"),
-        app_commands.Choice(name="🎬 Anime & Pop Culture", value="anime and pop culture"),
-    ])
-    async def game_trivia(interaction: discord.Interaction, topic: str = "video games"):
-        await interaction.response.defer(ephemeral=False)
-        raw = await ai_chat(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "Return ONLY valid JSON with keys: "
-                        '{"q": "short fun trivia question", "options": ["opt1", "opt2", "opt3", "opt4"], "answer": 0}. '
-                        "answer must be integer 0-3. No markdown fences, no extra text."
-                    ),
-                },
-                {"role": "user", "content": f"Generate one medium-difficulty trivia question about {topic}."},
-            ],
-            max_tokens=220,
-            timeout_s=10.0,
-            temperature=0.85,
-        )
-        parsed = None
-        if raw:
-            try:
-                m = re.search(r"\{.*\}", raw, re.DOTALL)
-                if m:
-                    parsed = json.loads(m.group(0))
-            except Exception:
-                parsed = None
-
-        if not (
-            isinstance(parsed, dict)
-            and isinstance(parsed.get("q"), str)
-            and isinstance(parsed.get("options"), list)
-            and len(parsed["options"]) == 4
-            and isinstance(parsed.get("answer"), int)
-            and 0 <= parsed["answer"] <= 3
-        ):
-            parsed = {
-                "q": "Which year did Discord officially launch to the public?",
-                "options": ["2013", "2015", "2017", "2018"],
-                "answer": 1,
-            }
-
-        opts = [str(o)[:80] for o in parsed["options"]]
-        opts_txt = "\n".join(f"`{TriviaView.LETTERS[i]}` {opt}" for i, opt in enumerate(opts))
-        e = brand_embed(
-            title="🧠 F0RB1D TRIVIA",
-            description=f"**{parsed['q'][:240]}**\n\n{opts_txt}\n\n*Pick A, B, C, or D within 45s to win `+40 XP`!*",
-            color=BRAND_COLOR,
-            footer="F0RB1D // ARCADE",
-            timestamp=False,
-        )
-        await reply_interaction(
-            interaction,
-            embed=e,
-            view=TriviaView(interaction.user, parsed["q"][:240], opts, parsed["answer"]),
-            ephemeral=False,
-        )
-
-    @game_group.command(name="rps", description="Play Rock-Paper-Scissors vs F0RB1D AI (+30 XP win).")
-    async def game_rps(interaction: discord.Interaction):
-        e = brand_embed(
-            title="🎮 ROCK · PAPER · SCISSORS",
-            description=f"{interaction.user.mention}, lock in your move below! ⚡",
-            color=BRAND_COLOR,
-            footer="F0RB1D // ARCADE",
-            timestamp=False,
-        )
-        await reply_interaction(interaction, embed=e, view=RPSView(interaction.user), ephemeral=False)
-
-    @game_group.command(name="tictactoe", description="Challenge another member to 3x3 Tic-Tac-Toe (+45 XP win).")
-    async def game_ttt(interaction: discord.Interaction, opponent: discord.Member):
-        if opponent.bot or opponent.id == interaction.user.id:
-            await reply_interaction(interaction, embed=err_embed("Pick another human member to challenge!"), ephemeral=True)
-            return
-        v = TicTacToeView(interaction.user, opponent)
-        await reply_interaction(interaction, embed=v.status_embed(), view=v, ephemeral=False)
-
-    @game_group.command(name="8ball", description="Ask F0RB1D's sharp oracle a yes/no question.")
-    async def game_8ball(interaction: discord.Interaction, question: str):
-        e = brand_embed(
-            title="🎱 F0RB1D ORACLE",
-            description=f"**Q:** {question[:300]}\n**A:** {random.choice(EIGHT_BALL_ANSWERS)}",
-            color=CARD_COLOR,
-            footer="F0RB1D // ARCADE",
-            timestamp=False,
-        )
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
-    tree.add_command(game_group)
-
-    # --------------------------------------------------------
-    # 8. INFO & UTILITY SUITE (/info, /stop, /say, /status)
-    # --------------------------------------------------------
-    info_group = app_commands.Group(name="info", description="Clean server, user, avatar & snipe utilities.", guild_only=True)
-
-    @info_group.command(name="snipe", description="Reveal the most recently deleted message in THIS channel.")
-    async def info_snipe(interaction: discord.Interaction):
-        data = _snipe_cache.get((interaction.guild_id, interaction.channel_id))
-        if not data or (time.time() - data["ts"]) > SNIPE_TTL_S:
-            await reply_interaction(interaction, embed=info_embed("Nothing recently deleted in this channel."), ephemeral=False)
-            return
-        e = brand_embed(
-            description=f"> {data['content']}\n\nDeleted <t:{int(data['ts'])}:R>",
-            color=CARD_COLOR,
-            footer="F0RB1D // SNIPE",
-            timestamp=False,
-        )
-        e.set_author(name=data["author"], icon_url=data["avatar"])
-        if data.get("image"):
-            e.set_image(url=data["image"])
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
-    @info_group.command(name="user", description="View a member's profile card.")
-    async def info_user(interaction: discord.Interaction, member: Optional[discord.Member] = None):
-        m = member or interaction.user
-        roles = [r.mention for r in reversed(m.roles) if not r.is_default()][:8]
-        e = brand_embed(
-            color=m.color if m.color.value else BRAND_COLOR,
-            footer=f"ID: {m.id} · F0RB1D // INFO",
-        )
-        e.set_author(name=f"{m.display_name} (@{m.name})", icon_url=m.display_avatar.url)
-        e.set_thumbnail(url=m.display_avatar.url)
-        e.add_field(name="📅 Created", value=f"<t:{int(m.created_at.timestamp())}:R>", inline=True)
-        if m.joined_at:
-            e.add_field(name="📥 Joined", value=f"<t:{int(m.joined_at.timestamp())}:R>", inline=True)
-        e.add_field(name="🎭 Roles", value=" ".join(roles) if roles else "*None*", inline=False)
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
-    @info_group.command(name="server", description="View server overview card.")
-    async def info_server(interaction: discord.Interaction):
-        g = interaction.guild
-        e = brand_embed(
-            title=f"🏠 {g.name}",
-            color=BRAND_COLOR,
-            footer=f"ID: {g.id} · F0RB1D // INFO",
-        )
-        if g.icon:
-            e.set_thumbnail(url=g.icon.url)
-        e.add_field(name="👑 Owner", value=f"<@{g.owner_id}>", inline=True)
-        e.add_field(name="👥 Members", value=f"`{g.member_count or 0:,}`", inline=True)
-        e.add_field(name="🚀 Boosts", value=f"`Lv.{g.premium_tier}` ({g.premium_subscription_count})", inline=True)
-        e.add_field(name="💬 Channels", value=f"`{len(g.text_channels)}` text · `{len(g.voice_channels)}` voice", inline=True)
-        e.add_field(name="📅 Created", value=f"<t:{int(g.created_at.timestamp())}:R>", inline=True)
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
-    @info_group.command(name="avatar", description="Grab a member's full-res avatar.")
-    async def info_avatar(interaction: discord.Interaction, member: Optional[discord.Member] = None):
-        m = member or interaction.user
-        url = m.display_avatar.replace(size=1024).url
-        e = brand_embed(title=f"🖼️ {m.display_name}'s Avatar", color=CARD_COLOR, footer="F0RB1D // AVATAR", timestamp=False)
-        e.set_image(url=url)
-        await reply_interaction(interaction, embed=e, view=MediaLinkView(url, label="Download HD"), ephemeral=False)
-
-    tree.add_command(info_group)
-
-    @tree.command(name="stop", description="Stop active modules in THIS channel.")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def stop_cmd(interaction: discord.Interaction):
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-        view = StopView(cfg, interaction.channel_id, interaction=interaction)
-        e = brand_embed(
-            title="🛑 Module Control",
-            description=f"🔒 **Admin Only** · Pick any module in <#{interaction.channel_id}> to disable.",
-            color=CARD_COLOR,
-            footer="F0RB1D // MODULE STOP",
-            timestamp=False,
-        )
-        await reply_interaction(interaction, embed=e, view=view, ephemeral=True)
-
-    @tree.command(name="say", description="Send a message or file through F0RB1D AI (max 5MB).")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    @app_commands.checks.has_permissions(administrator=True)
-    async def say_cmd(
-        interaction: discord.Interaction,
-        text: Optional[str] = None,
-        file: Optional[discord.Attachment] = None,
-    ):
-        if not text and not file:
-            await reply_interaction(interaction, embed=err_embed("Provide text or a file attachment."))
-            return
-        if not can_send_in(interaction.channel, need_files=bool(file)):
-            await reply_interaction(interaction, embed=err_embed("Missing `Send Messages` or `Attach Files` permission."))
-            return
-        if file and file.size > MAX_SAY_FILE_BYTES:
-            await reply_interaction(interaction, embed=err_embed("File too large (max **5 MB**)."))
-            return
-        await interaction.response.defer(ephemeral=True)
-        kwargs: Dict[str, Any] = {
-            "allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=True)
-        }
-        if text:
-            kwargs["content"] = text[:2000]
-        if file:
-            kwargs["file"] = await file.to_file()
-        try:
-            await interaction.channel.send(**kwargs)
-            await interaction.edit_original_response(embed=ok_embed("Message dispatched. ⚡"))
-        except discord.HTTPException as e:
-            await interaction.edit_original_response(embed=err_embed(f"Could not send message (`HTTP {e.status}`)."))
-
-    @tree.command(name="status", description="Live system diagnostics & channel status.")
-    @app_commands.guild_only()
-    async def status_cmd(interaction: discord.Interaction):
-        cfg = await ensure_guild_config(interaction)
-        if cfg is None:
-            await reply_interaction(interaction, embed=err_embed("Storage temporarily unavailable."))
-            return
-
-        total_m = int((time.time() - client.started_at) // 60)
-        hrs, mins = divmod(total_m, 60)
-        uptime_str = f"{hrs}h {mins}m" if hrs else f"{mins}m"
-
-        lat = client.latency
-        ping_ms = round(lat * 1000) if 0 <= lat < float("inf") else 0
-
-        active = [
-            f"{FEATURE_ICONS[k]} `{FEATURE_LABELS[k]}`"
-            for k in FEATURE_LABELS
-            if feature_is_on(cfg, interaction.channel_id, k)
-        ]
-
-        ready_tiers = sum(1 for m in AI_MODEL_CHAIN if _model_breakers[m].ok())
-        total_tiers = len(AI_MODEL_CHAIN)
-        tier_mode = "Primary" if _active_ai_tier == 1 else f"Backup #{_active_ai_tier - 1}"
-        vibe_label = AI_VIBES.get(cfg.get("vibe", "hype"), AI_VIBES["hype"])[0]
-
-        health_lines = (
-            f"{ai_breaker.badge()} **Core AI** · `{tier_mode}` ({ready_tiers}/{total_tiers} ready)\n"
-            f"🟢 `ARMED` **Watchdog** (`{_watchdog_restarts}` recoveries)\n"
-            f"{unsplash_breaker.badge()} **Icons & PFPs** · {giphy_breaker.badge()} **Banners**\n"
-            f"{meme_breaker.badge()} **Memes** · {draw_breaker.badge()} **Image Engine**"
-        )
-
-        e = brand_embed(
-            title="⚡ F0RB1D // SYSTEM STATUS",
-            description="Built strictly by **FORB1D** · Apex Per-Server Engine",
-            color=BRAND_COLOR,
-            footer="F0RB1D // DIAGNOSTICS",
-        )
-        e.add_field(name="🌐 Servers", value=f"`{len(client.guilds)}`", inline=True)
-        e.add_field(name="📡 Latency", value=f"`{ping_ms}ms`", inline=True)
-        e.add_field(name="⏱️ Uptime", value=f"`{uptime_str}`", inline=True)
-        e.add_field(name="🤖 AI", value=f"{'🟢 `ON`' if cfg['ai_enabled'] else '🔴 `OFF`'} · `{vibe_label}`", inline=True)
-        e.add_field(name="🛡️ Defense", value=f"Nuke `{'ON' if cfg['antinuke']['enabled'] else 'OFF'}` · Guard `{'ON' if cfg['guard']['enabled'] else 'OFF'}`", inline=True)
-        e.add_field(name="💾 Storage", value=f"`{'Cloud' if UPSTASH_URL else 'Local'}` ({len(_guild_dirty)} sync)", inline=True)
-        e.add_field(name="📍 This Channel", value=" · ".join(active) if active else "*No modules active*", inline=False)
-        e.add_field(name="🩺 Live Modules", value=health_lines, inline=False)
-        await reply_interaction(interaction, embed=e, ephemeral=False)
-
     @tree.error
     async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
         orig = getattr(error, "original", error)
@@ -4444,7 +5668,7 @@ async def start_health() -> web.AppRunner:
     return runner
 
 # ============================================================
-# ENTRYPOINT (Fresh-Client 429 Backoff + Watchdog Recovery)
+# ENTRYPOINT (Zero-Hang Fresh-Client Backoff + Watchdog Recovery)
 # ============================================================
 async def main():
     global shutdown_event, current_bot, _backoff_seconds
