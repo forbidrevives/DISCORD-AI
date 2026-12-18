@@ -1319,8 +1319,18 @@ async def fetch_pollinations_image(prompt: str) -> Optional[Tuple[bytes, str]]:
 # ============================================================
 # VC MUSIC ENGINE (SoundCloud-First + Spotify + Deck + Auto-DJ)
 # ============================================================
-FFMPEG_BEFORE_OPTS = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+FFMPEG_DIRECT_BEFORE = "-loglevel warning -nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+FFMPEG_HLS_BEFORE = "-loglevel warning -nostdin -protocol_whitelist file,http,https,tcp,tls,crypto"
 FFMPEG_OPTS = "-vn"
+
+def _ensure_opus_loaded() -> bool:
+    if discord.opus.is_loaded():
+        return True
+    try:
+        discord.opus._load_default()
+        return discord.opus.is_loaded()
+    except Exception:
+        return False
 
 async def _resolve_spotify_query(url: str) -> Optional[str]:
     """Resolves a Spotify track URL into a plain searchable 'Title Artist' string."""
@@ -1364,10 +1374,10 @@ def _extract_track_sync(query: str, is_direct_url: bool = False) -> Tuple[Option
     if yt_dlp is None:
         return None, "Music engine (`yt-dlp`) is not installed on this host."
 
-    # SoundCloud doesn't IP-block Render cloud servers; try SoundCloud first for searches, then YouTube
+    # SoundCloud usually avoids Render datacenter IP blocks; try it first for text searches
     targets = [query] if is_direct_url else [f"scsearch1:{query}", f"ytsearch1:{query}"]
     base_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[protocol!*=m3u8]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -1399,10 +1409,14 @@ def _extract_track_sync(query: str, is_direct_url: bool = False) -> Tuple[Option
                 stream_url = info.get("url")
                 if not stream_url:
                     continue
+                proto = str(info.get("protocol") or "").lower()
+                ua = str((info.get("http_headers") or {}).get("User-Agent") or "")
                 return {
                     "title": str(info.get("title") or "Unknown Track")[:120],
                     "webpage_url": str(info.get("webpage_url") or target),
                     "stream_url": stream_url,
+                    "protocol": proto,
+                    "user_agent": ua,
                     "duration": duration,
                     "thumbnail": info.get("thumbnail") if is_valid_http_url(info.get("thumbnail")) else None,
                     "fetched_at": time.time(),
@@ -1461,12 +1475,13 @@ class MusicSession:
         self.queue: deque[Dict[str, Any]] = deque()
         self.history: deque[str] = deque(maxlen=12)
         self.current: Optional[Dict[str, Any]] = None
-        self.volume: float = 0.55
+        self.volume: float = 0.75
         self.loop_track: bool = False
         self.auto_dj: bool = False
         self.text_channel_id: Optional[int] = None
         self._idle_task: Optional[asyncio.Task] = None
         self._play_lock = asyncio.Lock()
+        self._early_fails: int = 0
 
     def cancel_idle(self):
         if self._idle_task and not self._idle_task.done():
@@ -1531,6 +1546,23 @@ class MusicSession:
             track["requester_id"] = 0
         return track
 
+    def _on_track_end(self, err: Optional[Exception], track: Dict[str, Any], played_s: float, is_hls: bool):
+        if err:
+            log.warning("Voice playback error (%s): %s", self.guild_id, err)
+            self._early_fails += 1
+        elif played_s < 1.5 and track.get("duration", 0) > 10:
+            log.warning(
+                "Track ended early (%.2fs) in guild %s: '%s' (hls=%s)",
+                played_s, self.guild_id, track["title"], is_hls,
+            )
+            self._early_fails += 1
+            if self.loop_track:
+                self.loop_track = False
+                log.warning("Loop disabled in guild %s after early track failure.", self.guild_id)
+        else:
+            self._early_fails = 0
+        spawn_task(self.play_next())
+
     async def play_next(self):
         async with self._play_lock:
             guild = self.client.get_guild(self.guild_id)
@@ -1552,10 +1584,12 @@ class MusicSession:
                 track = prev
             elif self.queue:
                 track = self.queue.popleft()
-            elif self.auto_dj and prev and humans:
+            elif self.auto_dj and prev and humans and self._early_fails < 2:
                 track = await self._pick_autodj_track(prev["title"])
 
             if not track:
+                if self._early_fails >= 2:
+                    self._early_fails = 0
                 self.current = None
                 self.schedule_idle_leave("5 minutes of inactivity")
                 return
@@ -1563,10 +1597,15 @@ class MusicSession:
             if (time.time() - track.get("fetched_at", 0)) > 1200:
                 refreshed, _ = await asyncio.to_thread(_extract_track_sync, track["webpage_url"], True)
                 if refreshed:
-                    track["stream_url"] = refreshed["stream_url"]
-                    track["fetched_at"] = refreshed["fetched_at"]
+                    track.update({
+                        "stream_url": refreshed["stream_url"],
+                        "protocol": refreshed["protocol"],
+                        "user_agent": refreshed["user_agent"],
+                        "fetched_at": refreshed["fetched_at"],
+                    })
 
             if not FFMPEG_EXE:
+                log.error("FFMPEG_EXE missing — cannot play audio.")
                 self.current = None
                 return
 
@@ -1575,27 +1614,64 @@ class MusicSession:
                 self.history.append(track["title"])
             self.cancel_idle()
 
+            is_hls = ("m3u8" in track.get("protocol", "")) or (".m3u8" in track["stream_url"].lower())
+            before_opts = FFMPEG_HLS_BEFORE if is_hls else FFMPEG_DIRECT_BEFORE
+            ua = str(track.get("user_agent") or "").replace("\\", "").replace('"', "").replace("\r", "").replace("\n", "").strip()
+            if ua:
+                before_opts += f' -user_agent "{ua}"'
+
+            opus_ok = _ensure_opus_loaded()
+            log.info(
+                "Starting playback in guild %s: '%s' (proto=%s, hls=%s, opus=%s)",
+                self.guild_id, track["title"], track.get("protocol", "?"), is_hls, opus_ok,
+            )
+
+            source: Optional[discord.AudioSource] = None
             try:
-                raw_src = discord.FFmpegPCMAudio(
-                    track["stream_url"],
-                    executable=FFMPEG_EXE,
-                    before_options=FFMPEG_BEFORE_OPTS,
-                    options=FFMPEG_OPTS,
-                )
-                source = discord.PCMVolumeTransformer(raw_src, volume=self.volume)
+                if opus_ok:
+                    raw_src = discord.FFmpegPCMAudio(
+                        track["stream_url"],
+                        executable=FFMPEG_EXE,
+                        before_options=before_opts,
+                        options=FFMPEG_OPTS,
+                        stderr=sys.stderr,
+                    )
+                    source = discord.PCMVolumeTransformer(raw_src, volume=self.volume)
+                else:
+                    # Zero-libopus fallback: encode straight to Opus inside FFmpeg (direct bitrate skips ffprobe)
+                    source = discord.FFmpegOpusAudio(
+                        track["stream_url"],
+                        executable=FFMPEG_EXE,
+                        bitrate=128,
+                        codec="libopus",
+                        before_options=before_opts,
+                        options=f'-vn -filter:a "volume={self.volume:.2f}"',
+                        stderr=sys.stderr,
+                    )
             except Exception as e:
                 log.warning("FFmpeg source failed (%s): %s", self.guild_id, e)
+                self._early_fails += 1
                 self.current = None
                 spawn_task(self.play_next())
                 return
 
-            def _after(err):
-                if err:
-                    log.warning("Voice playback error (%s): %s", self.guild_id, err)
-                if not self.client.is_closed():
-                    self.client.loop.call_soon_threadsafe(lambda: spawn_task(self.play_next()))
+            started_mono = time.monotonic()
 
-            vc.play(source, after=_after)
+            def _after(err):
+                played_s = time.monotonic() - started_mono
+                if not self.client.is_closed() and not self.client.loop.is_closed():
+                    self.client.loop.call_soon_threadsafe(self._on_track_end, err, track, played_s, is_hls)
+
+            try:
+                vc.play(source, after=_after)
+            except Exception as e:
+                log.warning("vc.play failed (%s): %s", self.guild_id, e)
+                try:
+                    source.cleanup()
+                except Exception:
+                    pass
+                self.current = None
+                return
 
             if not humans:
                 self.schedule_idle_leave("5 minutes alone in voice channel")
@@ -4405,7 +4481,11 @@ def register_bot_commands(client: F0RB1DBot):
                 "roast": "Even the FBI couldn't build a profile on someone this quiet. 💀",
             }
 
-        aura = max(-999, min(10000, int(data.get("aura", 5000))))
+        try:
+            raw_aura = int(str(data.get("aura", 5000)).replace(",", "").replace("+", "").strip())
+        except (ValueError, TypeError):
+            raw_aura = 5000
+        aura = max(-999, min(10000, raw_aura))
         ratio = (aura + 999) / 10999
         sign = "+" if aura >= 0 else ""
         e = brand_embed(
@@ -5125,7 +5205,7 @@ def register_bot_commands(client: F0RB1DBot):
         vc = interaction.guild.voice_client
         try:
             if vc is None or not vc.is_connected():
-                vc = await target_vc.connect(timeout=15.0, reconnect=True)
+                vc = await target_vc.connect(timeout=15.0, reconnect=True, self_deaf=True)
             elif vc.channel != target_vc:
                 humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
                 if humans and (vc.is_playing() or vc.is_paused()):
