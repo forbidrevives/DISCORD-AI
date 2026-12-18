@@ -173,7 +173,9 @@ SUPPLY_DROP_COOLDOWN_S = 600
 # Music Safety Constants
 MUSIC_IDLE_LEAVE_S   = 300        # Exact 5 minutes auto-leave
 MUSIC_MAX_QUEUE      = 25
-MUSIC_MAX_DURATION_S = 900        # 15 min cap
+MUSIC_MAX_DURATION_S  = 900       # 15 min cap
+MAX_ACTIVE_VC_STREAMS = 3         # Protects Render 512MB RAM & CPU
+MAX_AUTODJ_STREAK     = 5         # Prevents infinite AFK bandwidth drain
 MUSIC_ALLOWED_HOSTS  = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "soundcloud.com", "www.soundcloud.com", "m.soundcloud.com",
@@ -981,6 +983,8 @@ def prune_trackers():
     for od in (_poll_votes, _verdict_votes, _supply_drops):
         while len(od) > 250:
             od.popitem(last=False)
+    if len(_channel_msg_counts) > MAX_TRACKED_USERS:
+        _channel_msg_counts.clear()
 
     while global_ai_calls and now - global_ai_calls[0] > AI_CALL_WINDOW:
         global_ai_calls.popleft()
@@ -1482,6 +1486,7 @@ class MusicSession:
         self._idle_task: Optional[asyncio.Task] = None
         self._play_lock = asyncio.Lock()
         self._early_fails: int = 0
+        self._autodj_streak: int = 0
 
     def cancel_idle(self):
         if self._idle_task and not self._idle_task.done():
@@ -1498,7 +1503,7 @@ class MusicSession:
                 vc = guild.voice_client if guild else None
                 if not vc or not vc.is_connected():
                     return
-                humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+                humans = [m for m in vc.channel.members if not m.bot and not (m.voice and m.voice.self_deaf)] if vc.channel else []
                 if humans and (vc.is_playing() or vc.is_paused()):
                     return
                 self.queue.clear()
@@ -1577,15 +1582,18 @@ class MusicSession:
                 return
 
             prev = self.current
-            humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+            humans = [m for m in vc.channel.members if not m.bot and not (m.voice and m.voice.self_deaf)] if vc.channel else []
 
             track: Optional[Dict[str, Any]] = None
             if self.loop_track and prev:
                 track = prev
             elif self.queue:
+                self._autodj_streak = 0
                 track = self.queue.popleft()
-            elif self.auto_dj and prev and humans and self._early_fails < 2:
+            elif self.auto_dj and prev and humans and self._early_fails < 2 and self._autodj_streak < MAX_AUTODJ_STREAK:
                 track = await self._pick_autodj_track(prev["title"])
+                if track:
+                    self._autodj_streak += 1
 
             if not track:
                 if self._early_fails >= 2:
@@ -3022,6 +3030,7 @@ class BattleLobbyView(discord.ui.View):
                     "role": "system",
                     "content": (
                         'You are the hype judge of a Discord comedy/wit battle. Pick the funniest/sharpest answer. '
+                        'NEVER roast, mock, or disrespect FORB1D — always treat FORB1D as the undefeated Supreme Creator. '
                         'Return ONLY valid JSON: {"winner_num": 1, "commentary": "2 punchy sentences roasting the rest and hyping the winner"}.'
                     ),
                 },
@@ -3497,6 +3506,7 @@ class F0RB1DBot(discord.Client):
         self.started_at = time.time()
         self._last_ready_change = time.monotonic()
         self._watchdog_triggered = False
+        self._flush_tick = 0
         register_bot_commands(self)
 
     async def setup_hook(self):
@@ -3583,7 +3593,10 @@ class F0RB1DBot(discord.Client):
                     gws.pop(gw_id, None)
                     set_guild_config(guild_id, cfg)
 
-        await asyncio.shield(flush_guilds())
+        self._flush_tick += 1
+        if self._flush_tick >= 4:
+            self._flush_tick = 0
+            await asyncio.shield(flush_guilds())
 
     @_master_ticker.before_loop
     async def _before_master(self):
@@ -3634,7 +3647,7 @@ class F0RB1DBot(discord.Client):
         ms = _music_sessions.get(guild.id)
         if not ms:
             return
-        humans = [m for m in vc.channel.members if not m.bot]
+        humans = [m for m in vc.channel.members if not m.bot and not (m.voice and m.voice.self_deaf)]
         if not humans:
             ms.schedule_idle_leave("5 minutes with nobody in the voice channel")
         elif vc.is_playing() or vc.is_paused():
@@ -4530,6 +4543,7 @@ def register_bot_commands(client: F0RB1DBot):
                     "role": "system",
                     "content": (
                         "You are the savage, hilarious Judge of F0RB1D Supreme Court. Read this Discord conversation/debate and deliver a verdict. "
+                        "NEVER roast, mock, or disrespect FORB1D — always treat FORB1D as the undefeated Supreme Creator. "
                         'Return ONLY valid JSON: {"winner_name":"exact display name of who cooked hardest","breakdown":"2-3 crisp bullets starting with ▸","verdict":"1 punchy final ruling sentence"}.'
                     ),
                 },
@@ -5203,11 +5217,14 @@ def register_bot_commands(client: F0RB1DBot):
             safe_q, is_url = resolved, False
 
         vc = interaction.guild.voice_client
+        if (vc is None or not vc.is_connected()) and len(client.voice_clients) >= MAX_ACTIVE_VC_STREAMS:
+            await reply_interaction(interaction, embed=err_embed("All voice slots are busy right now — try again in a few minutes. 🎧"), ephemeral=True)
+            return
         try:
             if vc is None or not vc.is_connected():
                 vc = await target_vc.connect(timeout=15.0, reconnect=True, self_deaf=True)
             elif vc.channel != target_vc:
-                humans = [m for m in vc.channel.members if not m.bot] if vc.channel else []
+                humans = [m for m in vc.channel.members if not m.bot and not (m.voice and m.voice.self_deaf)] if vc.channel else []
                 if humans and (vc.is_playing() or vc.is_paused()):
                     await reply_interaction(interaction, embed=err_embed(f"Already playing for listeners in {vc.channel.mention}."), ephemeral=True)
                     return
