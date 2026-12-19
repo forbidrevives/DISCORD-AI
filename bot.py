@@ -605,6 +605,7 @@ _supply_drops: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 _channel_msg_counts: OrderedDict[Tuple[int, int], int] = OrderedDict()
 _supply_drop_last: Dict[int, float] = {}
 _active_duels: Dict[int, Set[int]] = {}
+_active_wager_views: Set["TicTacToeView"] = set()
 _nuke_events: Dict[Tuple[int, int], deque] = {}
 _nuke_punished: Dict[Tuple[int, int], float] = {}
 _antinuke_locks: Dict[Tuple[int, Any], asyncio.Lock] = {}
@@ -1159,6 +1160,8 @@ def cleanup_guild_memory(guild_id: int):
     _loading_locks.pop(guild_id, None)
     _econ_locks.pop(guild_id, None)
     _active_duels.pop(guild_id, None)
+    for dv in [v for v in _active_wager_views if v.guild.id == guild_id]:
+        _active_wager_views.discard(dv)
     _supply_drop_last.pop(guild_id, None)
     _guild_recent_media.pop(guild_id, None)
     _guild_ai_calls.pop(guild_id, None)
@@ -3555,6 +3558,8 @@ class TicTacToeView(discord.ui.View):
         self.finished = False
         self._move_lock = asyncio.Lock()
         self.message: Optional[discord.Message] = None
+        if self.wager:
+            _active_wager_views.add(self)
         self._build_buttons()
 
     def _build_buttons(self):
@@ -3591,6 +3596,7 @@ class TicTacToeView(discord.ui.View):
     async def _release_duel(self, refund: bool = False):
         if not self.wager:
             return
+        _active_wager_views.discard(self)
         active = _active_duels.get(self.guild.id)
         if active:
             active.discard(self.p1.id)
@@ -6958,9 +6964,13 @@ async def start_health() -> web.AppRunner:
     log.info("Health server listening on :%d", PORT)
     return runner
 
-# ============================================================
-# ENTRYPOINT (Zero-Hang Fresh-Client Backoff + Watchdog Recovery)
-# ============================================================
+async def refund_active_duels_on_shutdown():
+    for dv in list(_active_wager_views):
+        async with dv._move_lock:
+            if not dv.finished:
+                dv.finished = True
+                dv.stop()
+                await dv._release_duel(refund=True)
 async def main():
     global shutdown_event, current_bot, _backoff_seconds
     shutdown_event = asyncio.Event()
@@ -7024,6 +7034,7 @@ async def main():
             for t in list(_bg_tasks):
                 t.cancel()
             await asyncio.gather(*list(_bg_tasks), return_exceptions=True)
+        await refund_active_duels_on_shutdown()
         await flush_guilds(allow_during_shutdown=True)
         await sessions.close()
         if ai_client is not None:
